@@ -4,6 +4,7 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Qwen4 TFQ: Metal admits the pinned V2b release metadata, with the same pinned tokenizer assets, affine projections and FP8 lexical lookup; the release's BF16 router and GDN projections stay apart from its Q8 matrices. A host check, `test-qwen4-cuda-admission-host`, runs the CUDA expert preflight over all 40 layers of each of the five pinned V2b packs from compact header metadata. No CUDA kernel, decoder or stored weight changes (#6667).
 - serve: a DFlash2 drafter folder given as the model is refused in one line that names the right command (`--drafter`), instead of failing on a missing tokenizer.
 
 - Inkling 2 Mini on XPU (Intel Arc Pro B70): the XPU open names the model and refuses it until its engine lands; the Xe2 DPAS arithmetic is a host model checked against the card; the attention kernels (prep, bias table, decode, prompt, merge) are under the kernel contract with named baselines, byte-equal across decode, verify, prompt and stream groupings, not yet served (#5525, refs #5026).
