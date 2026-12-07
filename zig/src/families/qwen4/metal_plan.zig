@@ -67,7 +67,7 @@ pub fn fit(c: *const cfg.Config, i: Inventory, o: Options, available: u64, p: *c
             if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
             continue;
         }
-        const plan = admission.Plan.make(c, .metal, try i.at(rows), .{ .capacity = capacity, .window = 16, .streams = streams, .budget = available - cache - draw, .embedding = i.embedding }, p) catch |err| {
+        const plan = admission.Plan.make(c, .metal, try i.at(rows), .{ .capacity = capacity, .window = 8, .streams = streams, .budget = available - cache - draw, .embedding = i.embedding }, p) catch |err| {
             if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
             return err;
         };
