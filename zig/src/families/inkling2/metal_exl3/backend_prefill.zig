@@ -170,6 +170,36 @@ pub fn warm(self: *Metal) !void {
         self.costs[rows - 1] = .{ .width = @intCast(rows), .ms = ms };
     }
     self.timed = st.window_rows;
+    if (self.options.streams > 1) try timeShared(self);
+}
+
+/// Four streams' shared forwards at each of `shared_widths`, the second of two runs timed, as the MLX backend's.
+fn timeShared(self: *Metal) !void {
+    var ids: [st.batch_rows]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
+    var caches: [4]st.Cache = undefined;
+    var made: usize = 0;
+    defer for (caches[0..made]) |*c| c.deinit();
+    for (&caches) |*c| {
+        c.* = try st.Cache.initForRing(self.model.device, st.batch_rows, &self.model.weight_plan, self.model.slidingRing());
+        made += 1;
+    }
+    self.shared_timed = 0;
+    for (be_base.shared_widths) |rows| {
+        var segs: [4]fwd.Segment = undefined;
+        for (&segs, &caches) |*g, *c| g.* = .{ .cache = c, .rows = rows / 4 };
+        var ms: f64 = 0;
+        for (0..2) |attempt| {
+            for (&caches) |*c| c.len = 0;
+            const t0 = now();
+            try fwd.runShared(self.model, &self.scratch, &segs, ids[0..rows], .{ .all = true });
+            if (attempt == 1) ms = now() - t0;
+        }
+        self.shared[self.shared_timed] = .{ .width = @intCast(rows), .ms = ms };
+        self.shared_timed += 1;
+    }
+    const n = self.shared_timed;
+    std.log.info("inkling2 EXL3: four-stream shared forwards {d:.2} ms at 4 rows, {d:.2} ms at 64", .{ self.shared[0].ms, self.shared[n - 1].ms });
 }
 
 pub fn now() f64 {

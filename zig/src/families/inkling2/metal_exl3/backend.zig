@@ -77,6 +77,9 @@ pub fn validateTaps(c: *const cfg.Config, taps: []const u32) !void {
 /// Drafts a stream of a shared round takes at most: four streams' rows then fill one window's 16.
 pub const shared_drafts = 3;
 
+/// Total rows of the four-stream shared forwards `warm` times (a row a stream up to sixteen).
+pub const shared_widths = [_]usize{ 4, 8, 16, 24, 32, 48, 64 };
+
 pub const Metal = struct {
     gpa: std.mem.Allocator,
     model: *Model,
@@ -98,6 +101,9 @@ pub const Metal = struct {
     /// A forward's ms by window width, timed by `warm`: the depth rule prices a lone stream's drafts with them.
     costs: [st.window_rows]lanes.config.Cost = undefined,
     timed: usize = 0,
+    /// Four streams' shared forwards by total rows, timed by `warm` (none: shared rounds decode plain).
+    shared: [shared_widths.len]lanes.config.Cost = undefined,
+    shared_timed: usize = 0,
     prefill_warm_drafter: bool = false,
     tap_gen: u64 = 0,
     drafter: ?Drafter = null,
@@ -159,7 +165,7 @@ pub const Metal = struct {
     }
 
     pub fn facts(self: *const Metal) lanes.Model {
-        return .{ .exact_width = st.window_rows, .gpu_tokens = true, .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .window_costs_lone = true, .shared_drafts = self.options.profile.shared_drafts, .copy_drafts = true };
+        return .{ .exact_width = st.window_rows, .gpu_tokens = true, .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .window_costs_lone = true, .shared_drafts = self.options.profile.shared_drafts, .copy_drafts = true, .shared_costs = self.shared[0..self.shared_timed], .shared_heads = self.shared_timed > 0 };
     }
 
     pub fn prepareFn(ptr: *anyopaque, taps: []const u32) !void {
@@ -341,3 +347,18 @@ pub const heldWindowValid = util.heldWindowValid;
 pub const planVerifyBatch = util.planVerifyBatch;
 pub const greedyArgmax = util.greedyArgmax;
 pub const firstLogprobRow = util.firstLogprobRow;
+
+test "Metal EXL3 shared rounds: plain until four-stream forwards are timed, then priced by them" {
+    var m: Metal = undefined;
+    m.options = .{ .capacity = 4096, .budget = 0 };
+    m.timed = 0;
+    m.shared_timed = 0;
+    try std.testing.expect(!m.facts().shared_heads);
+    for (&m.shared, shared_widths) |*c, w| c.* = .{ .width = @intCast(w), .ms = 30 + @as(f64, @floatFromInt(w)) };
+    m.shared_timed = shared_widths.len;
+    const f = m.facts();
+    try std.testing.expect(f.shared_heads and f.window_costs_lone and f.shared_costs.len == shared_widths.len);
+    var c = try lanes.Config.init(std.testing.allocator, f, st.window_rows, st.window_rows - 1);
+    defer c.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?f64, 34), c.shared_costs.get(4));
+}
