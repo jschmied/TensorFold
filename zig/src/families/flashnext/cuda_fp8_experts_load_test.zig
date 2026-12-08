@@ -27,6 +27,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             codes: [count][3][width * dims]u8,
             scales: [count][3][2]u16, // gate / up [1, 2], down [2, 1]
             values: [count][3][2]f32, // the scales' values, built in f32 and exact in BF16
+            wide: [count][3][2]f32, // F32 scales with all 24 mantissa bits used (Qwen4-35B-A3B stores F32)
+            f32: bool = false, // serve `wide` as F32 weight_scale_inv in place of the BF16 `scales`
             releases: usize = 0,
 
             fn init(s: *Set, seed: u64) void {
@@ -41,6 +43,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         v.* = std.math.ldexp(1 + m / 128, -9 + @as(i32, r.uintLessThan(u8, 4)));
                         bits.* = @truncate(@as(u32, @bitCast(v.*)) >> 16);
                     }
+                    for (&s.wide[e][p], s.values[e][p]) |*w, v| w.* = @bitCast(@as(u32, @bitCast(v)) | r.int(u16) | 1);
                 };
             }
 
@@ -64,7 +67,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const rest = tail[dot + 1 ..];
                     if (!std.mem.startsWith(u8, rest, proj)) continue;
                     if (std.mem.eql(u8, rest[proj.len..], ".weight")) return tensor(.f8_e4m3, shape(p, false), &s.codes[e][p]);
-                    if (std.mem.eql(u8, rest[proj.len..], ".weight_scale_inv")) return tensor(.bf16, shape(p, true), std.mem.sliceAsBytes(&s.scales[e][p]));
+                    if (std.mem.eql(u8, rest[proj.len..], ".weight_scale_inv")) return if (s.f32)
+                        tensor(.f32, shape(p, true), std.mem.sliceAsBytes(&s.wide[e][p]))
+                    else
+                        tensor(.bf16, shape(p, true), std.mem.sliceAsBytes(&s.scales[e][p]));
                 }
                 return error.MissingTensor;
             }
@@ -92,13 +98,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             fn init(s: *const Set) !Want {
                 const w: Want = .{ .up = try ta.alloc(u32, count * one.up), .down = try ta.alloc(u32, count * one.down), .up_scale = try ta.alloc(f32, count * 4), .down_scale = try ta.alloc(f32, count * 2) };
+                const sv = if (s.f32) &s.wide else &s.values;
                 for (0..count) |e| {
                     try fx.packGateUp(ta, w.up[e * one.up ..][0..one.up], &s.codes[e][0], &s.codes[e][1], width, dims);
                     fx.packOne(w.down[e * one.down ..][0..one.down], &s.codes[e][2], dims, width);
                     // [E][2][NI/128][D/128]: gate's two blocks, then up's; [E][1][D/128][NI/128]: down's two
-                    @memcpy(w.up_scale[e * 4 ..][0..2], &s.values[e][0]);
-                    @memcpy(w.up_scale[e * 4 + 2 ..][0..2], &s.values[e][1]);
-                    @memcpy(w.down_scale[e * 2 ..][0..2], &s.values[e][2]);
+                    @memcpy(w.up_scale[e * 4 ..][0..2], &sv[e][0]);
+                    @memcpy(w.up_scale[e * 4 + 2 ..][0..2], &sv[e][1]);
+                    @memcpy(w.down_scale[e * 2 ..][0..2], &sv[e][2]);
                 }
                 return w;
             }
@@ -154,6 +161,28 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try std.testing.expectError(error.UnsupportedQuantization, experts.loadShape(ta, &d, s, "language_model.mtp.layers.0.mlp", 1, 0, dims, width, count));
             try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
             try std.testing.expectError(error.UnexpectedTensor, fp8.packExpert(ta, s, "p", 0, dims, width, .{ .up = up, .down = down[1..], .up_scale = &us, .down_scale = &ds }));
+        }
+
+        test "Flash Next expert loader: FP8 experts: F32 block scales (Qwen4-35B-A3B's layers) load bit for bit, the same words" {
+            const s = try ta.create(Set);
+            defer ta.destroy(s);
+            s.init(0x48);
+            const bf16_words = try Want.init(s);
+            defer bf16_words.deinit();
+            s.f32 = true;
+            const want = try Want.init(s);
+            defer want.deinit();
+            try std.testing.expectEqualSlices(u32, bf16_words.up, want.up); // the scale dtype leaves the codes alone
+            try std.testing.expect(!std.mem.eql(f32, bf16_words.up_scale, want.up_scale)); // low bits a BF16 read drops
+            Fake.reset();
+            var d = Fake.driver();
+            var owned = try experts.loadShape(ta, &d, s, "model.language_model.layers.0.mlp", 1, 0, dims, width, count);
+            try want.expectOwned(owned);
+            owned.free();
+            try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
+            s.wide[0][1][0] = std.math.inf(f32); // a non-finite F32 scale is refused as a BF16 one is
+            try std.testing.expectError(error.UnsupportedQuantization, experts.loadShape(ta, &d, s, "model.language_model.layers.0.mlp", 1, 0, dims, width, count));
+            try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
         }
 
         test "Flash Next expert loader: FP8 MTP experts: world 2 is refused before the driver is touched, the format probe's borrow released" {

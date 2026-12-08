@@ -30,8 +30,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             _ = try @import("cuda_modelopt_threads.zig").NS(S).configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
             const checked = try config.read(gpa, io, dir);
             const mode = checked.mode;
-            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(mode == .modelopt, o.tp, o.slide, captured != null)) {
-                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 on one GPU with our own glue", .{});
+            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(config.serves(mode), o.tp, o.slide, captured != null)) {
+                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 or its block-FP8 export on one GPU with our own glue", .{});
                 return error.FlashNextQwen4MoeScope;
             }
             if (captured != null and !@import("cuda_widths.zig").NS(S).capturedServes(checked.widths)) {

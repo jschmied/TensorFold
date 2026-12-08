@@ -96,6 +96,13 @@ pub fn read(store: anytype, module: []const u8, n: usize, k: usize, dtype: types
     return .{ .weight = try weight(store, module, n, k, why), .scale_inv = try scales(store, module, n, k, dtype, why) };
 }
 
+/// `read` with the scale dtype the checkpoint stores (f32, bf16 or f16): MTP heads ship BF16, Qwen4's export F32.
+pub fn readStored(store: anytype, module: []const u8, n: usize, k: usize, why: ?*Why) !Host {
+    var buf: [320]u8 = undefined;
+    const t = try store.get(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ module, scale_tail }));
+    return read(store, module, n, k, t.dtype, why);
+}
+
 fn checked(store: anytype, module: []const u8, tail: []const u8, dtype: types.DType, shape: []const usize, why: ?*Why) !Tensor {
     var buf: [320]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ module, tail });

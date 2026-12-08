@@ -82,3 +82,21 @@ test "the published NVFP4 checkpoint selects and passes the 35B CUDA loader" {
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"hidden_size\":2048,\"num_hidden_layers\":48,\"num_experts\":256}" });
     try std.testing.expectError(error.UnsupportedFlashNextShape, shapeIn(a, io, dir));
 }
+
+test "Qwen4 FP8: the published FP8 config selects the 35B shape and fp8 mode; other modes stay refused by name" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("qwen4_fp8_config") });
+    try std.testing.expectEqual(flashnext_geom.qwen4_moe, try shapeIn(a, io, dir));
+    const q4 = @import("cuda_config.zig").NS(flashnext_geom.qwen4_moe);
+    try std.testing.expectEqual(q4.Mode.fp8, (try q4.read(a, io, dir)).mode);
+    for ([_]q4.Mode{ .affine, .modelopt, .tfq3, .fp8 }) |m| try std.testing.expectEqual(m == .modelopt or m == .fp8, q4.serves(m));
+    // Flash Next's shape: this gate passes every mode, and its read never selects FP8 (no export of that shape)
+    const fx = @import("cuda_config.zig").NS(flashnext_geom.flashnext);
+    for ([_]fx.Mode{ .affine, .modelopt, .tfq3, .fp8 }) |m| try std.testing.expect(fx.serves(m));
+    try std.testing.expect(!fx.fp8Admitted());
+}

@@ -163,6 +163,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return flashnext_geom.hasFp8Export(S);
         }
 
+        /// Whether this shape's CUDA path serves `m`: Qwen4-35B-A3B takes ModelOpt NVFP4 and its block-FP8 export only.
+        pub fn serves(m: Mode) bool {
+            return !flashnext_geom.isQwen4Moe(S) or m == .modelopt or m == .fp8;
+        }
+
         pub fn isFp8(qc: ?std.json.ObjectMap) bool {
             const q = qc orelse return false;
             const m = q.get("quant_method") orelse return false;

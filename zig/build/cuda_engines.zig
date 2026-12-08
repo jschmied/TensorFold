@@ -60,6 +60,7 @@ pub fn flashnextModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     m.addImport("qwen_vision", qwen_vision);
     m.addImport("living", core.import_table.get("living").?);
     m.addImport("engine_api", api); // its disk image (cuda_disk.zig) names the rows store's types: family()'s, the server's
+    m.addAnonymousImport("qwen4_fp8_config", .{ .root_source_file = b.path("zig/tests/fixtures/qwen4_fp8/config.json") });
     return m;
 }
 

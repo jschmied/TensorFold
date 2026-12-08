@@ -222,9 +222,9 @@ pub fn isQwen4Moe(s: Shape) bool {
     return s.experts == qwen4_moe.experts and s.dims == qwen4_moe.dims;
 }
 
-/// What the qwen4_moe shape serves: ModelOpt NVFP4 on one GPU with our own glue, text, images and video.
-pub fn qwen4MoeServes(modelopt: bool, tp: usize, slide: bool, captured: bool) bool {
-    return modelopt and tp == 1 and !slide and !captured;
+/// What the qwen4_moe shape serves: ModelOpt NVFP4 or block FP8 on one GPU with our own glue, text, images and video.
+pub fn qwen4MoeServes(format: bool, tp: usize, slide: bool, captured: bool) bool {
+    return format and tp == 1 and !slide and !captured;
 }
 
 comptime {

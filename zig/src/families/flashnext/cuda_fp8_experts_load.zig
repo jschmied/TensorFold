@@ -2,7 +2,7 @@ const flashnext_geom = @import("cuda_shape.zig");
 
 pub fn NS(comptime S: flashnext_geom.Shape) type {
     return struct {
-        //! The MTP head's block-FP8 routed experts: E4M3 weights, BF16 weight_scale_inv.
+        //! Block-FP8 routed experts (MTP heads, Qwen4-35B-A3B layers): E4M3 weights, BF16 or F32 weight_scale_inv.
         const std = @import("std");
         const core = @import("core");
         const cuda = @import("cuda");
@@ -79,10 +79,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             fx.packOne(out.down, try part(store, prefix, i, "down_proj", dims, width, out.down_scale), dims, width);
         }
 
-        /// One projection's E4M3 weight [n, k]; its BF16 weight_scale_inv widened into `scale`.
+        /// One projection's E4M3 weight [n, k]; its stored weight_scale_inv (exact in f32) widened into `scale`.
         fn part(store: anytype, prefix: []const u8, i: usize, name: []const u8, n: usize, k: usize, scale: []f32) ![]const u8 {
             var buf: [512]u8 = undefined;
-            const h = try core.quant.fp8.read(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, i, name }), n, k, .bf16, null);
+            const h = try core.quant.fp8.readStored(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, i, name }), n, k, null);
             try core.quant.fp8.widen(h.scale_inv, scale, true);
             return h.weight.bytes;
         }
