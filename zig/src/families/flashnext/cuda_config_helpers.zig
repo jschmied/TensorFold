@@ -1,5 +1,6 @@
 //! Config.json value helpers shared by the Flash Next admission checks.
 const std = @import("std");
+const flashnext_geom = @import("cuda_shape.zig");
 
 /// Settings the kernels fix, absent meaning the value they assume: a whole number, a float, a word or a flag.
 pub const Fixed = struct { name: []const u8, value: union(enum) { int: i64, float: f64, word: []const u8, flag: bool } };
@@ -35,4 +36,49 @@ pub fn holds(v: std.json.Value, want: @FieldType(Fixed, "value")) bool {
         .word => |w| v == .string and std.mem.eql(u8, v.string, w),
         .flag => |b| v == .bool and v.bool == b,
     };
+}
+
+pub fn parse(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !std.json.Parsed(std.json.Value) {
+    const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+    defer gpa.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
+    defer gpa.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{ .allocate = .alloc_always });
+    if (parsed.value != .object) {
+        parsed.deinit();
+        return error.UnsupportedCheckpoint;
+    }
+    return parsed;
+}
+
+pub fn textOf(root: std.json.ObjectMap) std.json.ObjectMap {
+    return if (root.get("text_config")) |v| (if (v == .object) v.object else root) else root;
+}
+
+/// Identify the compiled shape before native CUDA opens the device.
+pub fn shapeIn(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !flashnext_geom.Shape {
+    const parsed = try parse(gpa, io, dir);
+    defer parsed.deinit();
+    const text = textOf(parsed.value.object);
+    return flashnext_geom.select(int(text, "hidden_size"), int(text, "num_hidden_layers"), int(text, "num_experts")) orelse
+        error.UnsupportedFlashNextShape;
+}
+
+test "the published NVFP4 checkpoint selects and passes the 35B CUDA loader" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const name = "config.json";
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = @embedFile("fixtures/qwen4_35b_modelopt_config.json") });
+    try std.testing.expectEqual(flashnext_geom.qwen4_moe, try shapeIn(a, io, dir));
+    const config = @import("cuda_config.zig").NS(flashnext_geom.qwen4_moe);
+    const checked = try config.read(a, io, dir);
+    try std.testing.expectEqual(config.Mode.modelopt, checked.mode);
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"hidden_size\":2560,\"num_hidden_layers\":48,\"num_experts\":512}" });
+    try std.testing.expectEqual(flashnext_geom.flashnext, try shapeIn(a, io, dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"hidden_size\":2048,\"num_hidden_layers\":48,\"num_experts\":256}" });
+    try std.testing.expectError(error.UnsupportedFlashNextShape, shapeIn(a, io, dir));
 }
