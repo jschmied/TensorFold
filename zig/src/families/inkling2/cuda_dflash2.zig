@@ -303,7 +303,7 @@ pub const Drafter = struct {
         const d = cast(ptr);
         // shared rounds draft only where the target's timed rows and one serial block a held stream pay; untimed: plain
         const timed = d.n_shared > 0;
-        return .{ .fixed_block = true, .limit_shared_drafts = true, .depth = cfg.block_size - 1, .step_ms = d.step_ms, .prior = &draft_prior, .plain_guard = false, .shared_heads = timed, .stream_bytes = @intCast(streamBytes()), .shared_costs = d.shared[0..d.n_shared], .hold_costs = if (timed) &d.hold else &.{} };
+        return .{ .fixed_block = true, .zero_streams = true, .limit_shared_drafts = true, .depth = cfg.block_size - 1, .step_ms = d.step_ms, .prior = &draft_prior, .plain_guard = false, .shared_heads = timed, .stream_bytes = @intCast(streamBytes()), .shared_costs = d.shared[0..d.n_shared], .hold_costs = if (timed) &d.hold else &.{} };
     }
 
     fn openFn(ptr: *anyopaque, stream: *Stream) anyerror!void {
