@@ -39,6 +39,7 @@ test {
     _ = cuda_dflash2_weights;
     _ = cuda_dflash2_ops;
     _ = cuda_dflash2;
+    _ = @import("cuda_dflash2_test.zig");
     _ = @import("cuda_disk.zig");
     _ = @import("shared_kernels_test.zig");
     _ = @import("loop_round.zig");
