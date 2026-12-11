@@ -1,5 +1,6 @@
-//! The official 4.3-3B text checkpoint admitted by the GB10 recipe.
+//! The official 4.3-3B text checkpoints admitted by the GB10 recipe: the BF16 release and the INT4 release.
 const std = @import("std");
+const pq = @import("core").quant.pack_quantized;
 
 pub const hidden = 3072;
 pub const intermediate = 10752;
@@ -41,14 +42,31 @@ const Contract = struct {
     quantization_config: ?std.json.Value = null,
 };
 
-pub fn admit(a: std.mem.Allocator, json: []const u8) !void {
+/// How the projections are stored: BF16, or the INT4 release's compressed-tensors int4 g32 with int8 g128 modules.
+pub const Storage = union(enum) {
+    bf16,
+    pack_quantized: pq.Config,
+
+    pub fn deinit(s: *Storage) void {
+        if (s.* == .pack_quantized) s.pack_quantized.deinit();
+    }
+
+    /// `module`'s scheme, null for a module stored BF16.
+    pub fn schemeOf(s: *const Storage, module: []const u8) ?pq.Scheme {
+        return switch (s.*) {
+            .bf16 => null,
+            .pack_quantized => |*c| c.schemeOf(module),
+        };
+    }
+};
+
+pub fn admit(a: std.mem.Allocator, json: []const u8, why: *pq.Why) !Storage {
     const parsed = std.json.parseFromSlice(Contract, a, json, .{ .ignore_unknown_fields = true }) catch |err|
         return if (err == error.OutOfMemory) err else error.BadNanbeigeConfig;
     defer parsed.deinit();
     const c = parsed.value;
     const eq = std.mem.eql;
-    if (c.quantization_config != null or !eq(u8, c.torch_dtype, "bfloat16"))
-        return error.NanbeigeRequiresBf16;
+    if (!eq(u8, c.torch_dtype, "bfloat16")) return error.NanbeigeRequiresBf16;
     if (!eq(u8, c.model_type, "nanbeige") or c.architectures.len != 1 or
         !eq(u8, c.architectures[0], "NanbeigeForCausalLM") or !eq(u8, c.hidden_act, "silu") or
         c.hidden_size != hidden or c.intermediate_size != intermediate or c.num_hidden_layers != physical_layers or
@@ -58,12 +76,50 @@ pub fn admit(a: std.mem.Allocator, json: []const u8) !void {
         c.rope_theta != theta or c.rope_scaling != null or c.rms_norm_eps != eps or
         c.tie_word_embeddings or c.skip_loop_final_norm or c.attention_bias)
         return error.UnsupportedNanbeigeConfig;
+    const q = c.quantization_config orelse return .bf16;
+    if (q != .object) return error.NanbeigeQuantization;
+    var p = try pq.quantization(a, q.object, why) orelse {
+        const method = q.object.get("quant_method") orelse .null;
+        why.set("quantization_config.quant_method: {s}", .{if (method == .string) method.string else "not a name"});
+        return error.NanbeigeQuantization;
+    };
+    errdefer p.deinit();
+    try release(&p, why);
+    return .{ .pack_quantized = p };
 }
 
-pub fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+/// The INT4 release's own layout: int4 g32 asymmetric for every Linear, int8 g128 symmetric for named modules.
+fn release(p: *const pq.Config, why: *pq.Why) !void {
+    if (p.ignore.len != 2 or !p.ignored("lm_head") or !p.ignored("model.embed_tokens")) {
+        why.set("quantization_config.ignore: {d} names, expected lm_head and model.embed_tokens", .{p.ignore.len});
+        return error.NanbeigeQuantization;
+    }
+    var linear = false;
+    for (p.groups) |g| {
+        const want = if (g.linear) pq.int4_g32_asym else pq.int8_g128_sym;
+        if (!g.scheme.eql(want) or (g.linear and g.names.len != 0)) {
+            why.set("a group of int{d} g{d} {s}, expected int4 g32 asymmetric for Linear, int8 g128 symmetric by name", .{
+                g.scheme.bits, g.scheme.group, if (g.scheme.symmetric) "symmetric" else "asymmetric",
+            });
+            return error.NanbeigeQuantization;
+        }
+        linear = linear or g.linear;
+    }
+    if (!linear) {
+        why.set("quantization_config.config_groups: no group targets Linear", .{});
+        return error.NanbeigeQuantization;
+    }
+}
+
+/// config.json's storage, refused by name before any weight is read; the reason is logged.
+pub fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8) !Storage {
     const path = try std.fs.path.join(a, &.{ dir, "config.json" });
     defer a.free(path);
     const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
     defer a.free(json);
-    try admit(a, json);
+    var why: pq.Why = .{};
+    return admit(a, json, &why) catch |err| {
+        if (why.len > 0) std.log.err("Nanbeige4.3-3B: {s}", .{why.text()});
+        return err;
+    };
 }
