@@ -1,4 +1,4 @@
-//! XPU startup refusal checks for --vision (text-only families), unsupported --tp and TF_FLASHNEXT_MTP_WEIGHTS before device access.
+//! XPU startup refusals before device access: --vision (text-only families), --tp, TF_FLASHNEXT_MTP_WEIGHTS.
 const std = @import("std");
 const native = @import("xpu.zig");
 

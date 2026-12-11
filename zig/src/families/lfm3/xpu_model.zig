@@ -30,28 +30,7 @@ pub const Attn = struct { q: Table, k: Table, v: Table, g: Table, o: Table, qn: 
 const Mixer = union(enum) { conv: Conv, attn: Attn };
 pub const Layer = struct { op_norm: Buf, post_op: Buf, ffn_norm: Buf, post_ffn: Buf, w1: Table, w3: Table, w2: Table, mixer: Mixer };
 
-const Kernels = struct {
-    embed: rt.Kernel,
-    embed_tok: rt.Kernel,
-    conv_hist: rt.Kernel,
-    qmv: rt.Kernel,
-    head: rt.Kernel,
-    am_part: rt.Kernel,
-    am_fin: rt.Kernel,
-    pdense: rt.Kernel,
-    rms: rt.Kernel,
-    pan: rt.Kernel,
-    conv: rt.Kernel,
-    rope: rt.Kernel,
-    vst: rt.Kernel,
-    part: rt.Kernel,
-    merge: rt.Kernel,
-    swiglu: rt.Kernel,
-    qkvg: rt.Kernel,
-    w13: rt.Kernel,
-    rope_store: rt.Kernel,
-    pgemm: rt.Kernel,
-};
+const Kernels = @import("xpu_model_kernels.zig").Kernels;
 
 /// One stream's state: each conv layer's last six B*x rows, each attention layer's KV slots, and its position.
 pub const Seq = struct {
