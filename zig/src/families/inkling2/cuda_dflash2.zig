@@ -13,8 +13,8 @@ const round_costs = @import("cuda_round_costs.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
-/// Inkling 2 Mini's served acceptance by depth (c2/c3 price logs); first 7 match block=8, tail extends to block=16.
-const draft_prior = [_]f64{ 0.60, 0.65, 0.62, 0.60, 0.57, 0.54, 0.50, 0.47, 0.44, 0.41, 0.39, 0.37, 0.35, 0.33, 0.31 };
+/// Inkling 2 Mini's acceptance by depth, every round drafting 7 (T=1, GSM8K and MT-Bench-style); past 7 repeats it.
+const draft_prior = [_]f64{ 0.65, 0.67, 0.70, 0.72, 0.74, 0.78, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80 };
 fn nowMs() f64 {
     var ts: sys.c.timespec = undefined;
     _ = sys.c.clock_gettime(sys.c.CLOCK.MONOTONIC, &ts);
@@ -207,6 +207,8 @@ pub const Drafter = struct {
     shared: [round_costs.widths.len]lanes.config.Cost = undefined, // the target's verify forwards by total rows
     n_shared: usize = 0, // none timed: shared rounds decode plain
     hold: [1]lanes.hold_price.HoldCost = undefined, // one stream's block pass, sync and download: holds run serial
+    lone: [cfg.max_block_size]lanes.config.Cost = undefined, // a lone round's verify forward by rows (one slot)
+    n_lone: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, target: *const engine.Model, target_kernels: *const engine.Kernels, s: cuda.Stream, dir: []const u8) !*Drafter {
         const c = try cfg.readConfig(gpa, io, dir, &target.w.c);
@@ -226,6 +228,7 @@ pub const Drafter = struct {
         try d.reserve(1);
         errdefer for (&d.lanes) |*lane| if (lane.*) |*l| l.deinit();
         try d.warm();
+        try d.priceLone();
         std.log.info("inkling2 CUDA DFlash2: loaded {s} (layers={d}, block={d}, top_k={d}, block_ms={d:.2})", .{ dir, c.layers, c.block, c.top_k, d.step_ms * @as(f64, @floatFromInt(c.block - 1)) });
         return d;
     }
@@ -259,6 +262,13 @@ pub const Drafter = struct {
         d.hold = .{.{ .streams = 1, .depth = d.config.block - 1, .ms = full }};
         d.n_shared = n;
         std.log.info("inkling2 CUDA DFlash2: a held block {d:.2} ms at position 0, {d:.2} at a full window; two {d:.2}", .{ near, full, two });
+    }
+
+    /// A lone round's verify forward by rows 1 .. block on one slot: the depth rule prices lone depths from it.
+    fn priceLone(d: *Drafter) !void {
+        var timed: [round_costs.widths.len]lanes.config.Cost = undefined;
+        const n = try round_costs.time(@constCast(d.target), d.target_kernels, d.s, d.io, 1, d.config.block, &timed);
+        d.n_lone = round_costs.chainCosts(timed[0..n], d.config.block, &d.lone);
     }
 
     /// `k` serial held blocks at `anchor` as `holdFn` runs them (block, sync, download each), fastest of three.
@@ -312,7 +322,7 @@ pub const Drafter = struct {
         // shared rounds draft only where the target's timed rows and one serial block a held stream pay; untimed: plain
         const timed = d.n_shared > 0;
         const depth = d.config.block - 1;
-        return .{ .fixed_block = true, .limit_shared_drafts = true, .depth = depth, .step_ms = d.step_ms, .prior = draft_prior[0..depth], .plain_guard = false, .shared_heads = timed, .stream_bytes = @intCast(streamBytesFor(d.config.layers)), .shared_costs = d.shared[0..d.n_shared], .hold_costs = if (timed) &d.hold else &.{} };
+        return .{ .fixed_block = true, .limit_shared_drafts = true, .depth = depth, .step_ms = d.step_ms, .prior = draft_prior[0..depth], .plain_guard = false, .shared_heads = timed, .stream_bytes = @intCast(streamBytesFor(d.config.layers)), .window_costs = d.lone[0..d.n_lone], .shared_costs = d.shared[0..d.n_shared], .hold_costs = if (timed) &d.hold else &.{} };
     }
 
     fn openFn(ptr: *anyopaque, stream: *Stream) anyerror!void {
