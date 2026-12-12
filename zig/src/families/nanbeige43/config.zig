@@ -17,6 +17,14 @@ pub const vocab = 166144;
 pub const context_limit = 8192;
 pub const theta = 120000000;
 pub const eps: f32 = 1e-5;
+/// Each physical layer's projections, in the loader's order.
+pub const projections = [_][]const u8{
+    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+    "mlp.gate_proj",    "mlp.up_proj",      "mlp.down_proj",
+};
+/// The INT4 release's effective split over all 154 projections, as the loader resolves each one.
+pub const int4_modules = 121;
+pub const int8_modules = 33;
 
 const Contract = struct {
     architectures: []const []const u8,
@@ -109,6 +117,18 @@ fn release(p: *const pq.Config, why: *pq.Why) !void {
     }
     if (!linear) {
         why.set("quantization_config.config_groups: no group targets Linear", .{});
+        return error.NanbeigeQuantization;
+    }
+    var int8: usize = 0;
+    for (0..physical_layers) |i| for (projections) |part| {
+        var name: [64]u8 = undefined;
+        const module = std.fmt.bufPrint(&name, "model.layers.{d}.{s}", .{ i, part }) catch unreachable;
+        if (p.schemeOf(module).?.bits == 8) int8 += 1;
+    };
+    if (int8 != int8_modules) {
+        why.set("quantization_config.config_groups: {d} int4 g32 and {d} int8 g128 projections, the release has {d} and {d}", .{
+            physical_layers * projections.len - int8, int8, int4_modules, int8_modules,
+        });
         return error.NanbeigeQuantization;
     }
 }
