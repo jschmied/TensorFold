@@ -301,7 +301,12 @@ pub const Model = struct {
     pub fn snapSave(m: *Model) !*Snap {
         const sn = try m.gpa.create(Snap);
         errdefer m.gpa.destroy(sn);
-        sn.* = .{ .at = m.pos, .buf = try m.r.alloc(@intCast(@max(m.snapBytes(m.pos), 4))) };
+        var buf = try m.r.alloc(@intCast(@max(m.snapBytes(m.pos), 4)));
+        errdefer {
+            m.r.sync() catch {}; // no queued copy may outlive the buffer
+            buf.free();
+        }
+        sn.* = .{ .at = m.pos, .buf = buf };
         try m.snapCopy(sn, true);
         return sn;
     }

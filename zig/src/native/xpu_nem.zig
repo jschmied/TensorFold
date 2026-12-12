@@ -171,7 +171,8 @@ fn openFamily(comptime S: type, a: Allocator, gpa: Allocator, io: std.Io, o: api
     if (@hasDecl(S.Engine, "copy_only")) {
         if (@hasDecl(S, "copy_match")) h.backend.copy_match = S.copy_match;
         if (getenv("XPU_COPY_MATCH")) |v| h.backend.copy_match = std.fmt.parseInt(i64, v, 10) catch 4;
-        h.backend.streams = @min(@max(1, o.lanes), 8); // one sequence each (the engine holds up to 8)
+        const most: u32 = if (@hasDecl(S, "max_streams")) S.max_streams else 8; // the engine holds up to 8
+        h.backend.streams = @min(@max(1, o.lanes), most); // one sequence each
     } else if (h.backend.facts().exact_width > 1) {
         const mem = try h.ctx.gpu.memory();
         const memory: admit.Memory = .{ .free = mem.free, .size = mem.size, .allocated = xpu.rt.alloc_now };
@@ -184,7 +185,9 @@ fn openFamily(comptime S: type, a: Allocator, gpa: Allocator, io: std.Io, o: api
     const note = try S.note(a, h.engine);
     h.startup = try std.fmt.allocPrint(gpa, "Intel GPU engine: {s}, {d:.2} GB on the device, context {d}{s}; {d} stream(s) a round on the lane core, sampling on the host", .{ h.ctx.name(), @as(f64, @floatFromInt(xpu.rt.alloc_now)) / 1e9, window, note, h.backend.streams });
     const drafted = facts.exact_width > 1;
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = S.name, .lanes = h.backend.streams, .context_window = @intCast(window), .context_fitted = true, .startup = h.startup, .prefill_step = if (drafted and !@hasDecl(S.Engine, "copy_only")) S.promptRows(h.engine) else 0 });
+    // a family's lane admission keeps a slot past prompt + reply: the server's preflight leaves it too
+    const reserve: i64 = if (@hasDecl(S, "window_reserve")) S.window_reserve else 0;
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .name = S.name, .lanes = h.backend.streams, .context_window = @intCast(window - reserve), .context_fitted = true, .startup = h.startup, .prefill_step = if (drafted and !@hasDecl(S.Engine, "copy_only")) S.promptRows(h.engine) else 0 });
     // --prompt-cache-gib defaults to 4 GiB past 2 GiB; Sysman with a cache only: zesInit faults under WSL2
     const free = if (drafted) freeMemory(&h.ctx) else 0;
     const budget: u64 = if (free > 2 << 30) @min(want, free - (2 << 30)) else 0;

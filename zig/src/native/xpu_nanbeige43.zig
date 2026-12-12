@@ -13,6 +13,12 @@ pub const Engine = nb.engine.Engine;
 /// The tested window, also the default: a larger --context is refused by name before the driver opens.
 pub const default_context: i64 = nb.model.context_limit;
 
+/// Streams the lane host runs: one until more are measured on the 7.6 GiB card (the default asks for eight).
+pub const max_streams: u32 = 1;
+
+/// The lane admits prompt + reply + 1 positions (xpu_lane.zig): the server's preflight leaves that slot too.
+pub const window_reserve: i64 = 1;
+
 /// Windows cut at any row give the same bits: states are kept and resumed anywhere, short prompts too.
 pub const cache_rules: api.prompt_cache.Rules = .{ .min_prompt = 0, .min_gap = 64 };
 
@@ -32,7 +38,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
             "(compressed-tensors int4 g32 asymmetric with int8 g128 symmetric modules); its BF16 release does not fit",
         error.NanbeigeContext => std.fmt.comptimePrint("Nanbeige4.3-3B on the Intel GPU supports --context up to {d}", .{nb.model.context_limit}),
         error.NanbeigeQuantization, error.UnsupportedQuantization => "Nanbeige4.3-3B on the Intel GPU reads its INT4 release's " ++
-            "compressed-tensors pack-quantized int4 g32 asymmetric and int8 g128 symmetric weights only; the reason is logged",
+            "compressed-tensors pack-quantized int4 g32 asymmetric and int8 g128 symmetric weights only",
         error.BadNanbeigeConfig, error.UnsupportedNanbeigeConfig => "expected the official Nanbeige4.3-3B two-pass config",
         error.NanbeigeExtraTensors, error.UnexpectedTensor, error.MissingTensor => "expected the tensors of the official " ++
             "Nanbeige4.3-3B INT4 release; the tensor is logged",
@@ -43,6 +49,11 @@ pub fn explain(err: anyerror) ?[]const u8 {
 /// config.json's admission and the context, before the driver opens; null when the checkpoint is served.
 pub fn refuse(a: Allocator, io: std.Io, o: api.Open) ?[]const u8 {
     if (o.context) |w| if (w > nb.model.context_limit) return explain(error.NanbeigeContext);
+    if (o.drafter != null) return "Nanbeige4.3-3B on the Intel GPU drafts with the lane core's copies only: --drafter is not supported";
+    if (o.kv8) return "Nanbeige4.3-3B on the Intel GPU keeps BF16 KV: --kv-cache fp8 is not supported";
+    if (o.prompt_int8) return "Nanbeige4.3-3B on the Intel GPU runs prompts on BF16 activations: --prompt-precision int8 is not supported";
+    if (o.lanes_fixed and o.lanes > max_streams) return std.fmt.comptimePrint("Nanbeige4.3-3B on the Intel GPU serves {d} stream " ++
+        "(--parallel {d}): more are not measured to fit beside its weights", .{ max_streams, max_streams });
     const cannot = "Nanbeige4.3-3B: cannot read config.json";
     const path = std.fs.path.join(a, &.{ o.dir, "config.json" }) catch return cannot;
     defer a.free(path);
@@ -50,7 +61,11 @@ pub fn refuse(a: Allocator, io: std.Io, o: api.Open) ?[]const u8 {
     defer a.free(json);
     // admission without its log line: a refusal here is the answer, not an error
     var detail: nb.config.Why = .{};
-    var storage = nb.config.admit(a, json, &detail) catch |e| return explain(e) orelse cannot;
+    var storage = nb.config.admit(a, json, &detail) catch |e| {
+        const what = explain(e) orelse cannot;
+        if (detail.len == 0) return what;
+        return std.fmt.allocPrint(a, "{s} ({s})", .{ what, detail.text() }) catch what;
+    };
     defer storage.deinit();
     if (storage != .pack_quantized) return explain(error.NanbeigeXpuFormat);
     return null;

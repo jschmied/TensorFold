@@ -208,7 +208,7 @@ test "inkling2 refusal: an allocation failure at any step still refuses, before 
     try std.testing.expect(failed > 0);
 }
 
-test "nanbeige refusal: the XPU open refuses the BF16 and FP8 releases and a context past 2048 by name, before the driver" {
+test "nanbeige refusal: the XPU open refuses BF16, FP8, a context past 2048 and unbuilt options by name, before the driver" {
     const std = @import("std");
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -220,25 +220,34 @@ test "nanbeige refusal: the XPU open refuses the BF16 and FP8 releases and a con
     const spec = @import("xpu_nanbeige43.zig");
     const fp8 = try std.mem.replaceOwned(u8, a, nb.fixtures.bf16, "\"rope_scaling\": null", "\"quantization_config\": " ++
         "{\"quant_method\": \"fp8\", \"activation_scheme\": \"dynamic\", \"fmt\": \"e4m3\", \"weight_block_size\": [128, 128]}, \"rope_scaling\": null");
-    const Case = struct { config: []const u8, context: ?i64, err: anyerror };
+    const Open = @import("engine_api").Open;
+    const Case = struct { config: []const u8, o: Open, says: []const u8 };
+    const int4 = nb.fixtures.int4;
     // config.json alone and no Level Zero here: an open that went on would fail at the driver with another problem
     for ([_]Case{
-        .{ .config = nb.fixtures.bf16, .context = null, .err = error.NanbeigeXpuFormat },
-        .{ .config = fp8, .context = 2048, .err = error.NanbeigeQuantization },
-        .{ .config = nb.fixtures.int4, .context = 4096, .err = error.NanbeigeContext },
+        .{ .config = nb.fixtures.bf16, .o = .{ .dir = "", .model_type = "nanbeige" }, .says = spec.explain(error.NanbeigeXpuFormat).? },
+        .{ .config = fp8, .o = .{ .dir = "", .model_type = "nanbeige", .context = 2048 }, .says = spec.explain(error.NanbeigeQuantization).? },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .context = 4096 }, .says = spec.explain(error.NanbeigeContext).? },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .drafter = "d" }, .says = "--drafter is not supported" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .kv8 = true }, .says = "--kv-cache fp8 is not supported" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .prompt_int8 = true }, .says = "--prompt-precision int8 is not supported" },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .lanes = 2, .lanes_fixed = true }, .says = "(--parallel 1)" },
     }) |k| {
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = k.config });
-        const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var o = k.o;
+        o.dir = try tmp.dir.realPathFileAlloc(io, ".", a);
         var problem: []const u8 = "";
-        const o: @import("engine_api").Open = .{ .dir = dir, .model_type = "nanbeige", .context = k.context };
         try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
-        try std.testing.expectEqualStrings(spec.explain(k.err).?, problem);
+        if (std.mem.indexOf(u8, problem, k.says) == null) {
+            std.debug.print("refused with \"{s}\", expected it to name \"{s}\"\n", .{ problem, k.says });
+            return error.TestUnexpectedResult;
+        }
     }
     // the INT4 release at the tested context goes on to the driver: the refusals are the format's and context's alone
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = nb.fixtures.int4 });
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     var problem: []const u8 = "";
-    const o: @import("engine_api").Open = .{ .dir = dir, .model_type = "nanbeige", .context = 2048 };
+    const o: Open = .{ .dir = dir, .model_type = "nanbeige", .context = 2048 };
     try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
     for ([_]anyerror{ error.NanbeigeXpuFormat, error.NanbeigeQuantization, error.NanbeigeContext }) |e| try std.testing.expect(!std.mem.eql(u8, spec.explain(e).?, problem));
     try std.testing.expectEqual(@as(?[]const u8, null), spec.refuse(a, io, o));
