@@ -112,14 +112,16 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 4) {
-        std.debug.print("usage: tf-xpu-nanbeige43_fwd-test MODEL_DIR FIXTURE_DIR OUT_DIR [PROMPT_TOKENS=1984]\n", .{});
+        std.debug.print("usage: tf-xpu-nanbeige43_fwd-test MODEL_DIR FIXTURE_DIR OUT_DIR [PROMPT_TOKENS=1984 [prof]]\n", .{});
         return 2;
     }
     const dir = args[1];
-    // the prompt and its 64 decode steps fit the tested context
-    const bench_len: usize = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else model.context_limit - 64;
-    if (bench_len == 0 or bench_len + 64 > model.context_limit) {
-        std.debug.print("PROMPT_TOKENS must be 1..{d}: the prompt and 64 decode steps fit {d} positions\n", .{ model.context_limit - 64, model.context_limit });
+    // the prompt and its decode steps (64, and 16 profiled with `prof`) fit the tested context
+    const prof = args.len > 5 and std.mem.eql(u8, args[5], "prof");
+    const steps: usize = if (prof) 80 else 64;
+    const bench_len: usize = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else model.context_limit - steps;
+    if (bench_len == 0 or bench_len + steps > model.context_limit) {
+        std.debug.print("PROMPT_TOKENS must be 1..{d}: the prompt and {d} decode steps fit {d} positions\n", .{ model.context_limit - steps, steps, model.context_limit });
         return 2;
     }
     try std.Io.Dir.cwd().createDirPath(io, args[3]);
@@ -253,6 +255,15 @@ pub fn main(init: std.process.Init) !u8 {
         const pre_s = @as(f64, @floatFromInt(p1 - p0)) / 1e9;
         const dec_s = @as(f64, @floatFromInt(p2 - p1)) / 1e9;
         std.debug.print("TIMES prompt {d} tokens: first token {d:.2} s ({d:.1} tok/s prefill); decode 64 steps at depth {d}: {d:.2} tok/s\n", .{ bench_len, pre_s, @as(f64, @floatFromInt(bench_len)) / pre_s, bench_len, 64 / dec_s });
+        if (prof) { // 16 more steps with a sync around every launch: time by kernel, launch costs included
+            xpu.rt.prof_on = true;
+            for (0..16) |_| {
+                try m.forward(&.{tok}, true, null);
+                tok = try m.argmax();
+            }
+            xpu.rt.prof_on = false;
+            xpu.rt.profDump("16 decode steps");
+        }
         std.debug.print("memory: {d:.0} MiB on the device (allocation peak {d:.0} MiB), process peak {d} MiB\n", .{ @as(f64, @floatFromInt(xpu.rt.alloc_now)) / (1 << 20), @as(f64, @floatFromInt(xpu.rt.alloc_peak)) / (1 << 20), peakKiB(io, a) / 1024 });
     }
     std.debug.print("{s}\n", .{if (bad) "nanbeige43_fwd: FAILED" else "nanbeige43_fwd: ok"});

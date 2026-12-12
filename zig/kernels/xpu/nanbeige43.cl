@@ -98,7 +98,7 @@ inline float4 bf_at(__global const uint *w, __global const ushort *s, __global c
             if (k0 % 64 == 0)                                                                                           \
                 for (uint i = 0; i < 4; i++)                                                                            \
                     for (uint j = 0; j < 4; j++) part[i][j] = 0.0f;                                                     \
-            _Pragma("unroll") for (uint q = 0; q < 16; q++) {                                                           \
+            _Pragma("unroll 4") for (uint q = 0; q < 16; q++) {                                                         \
                 const float4 a = vload4(ly, &xs[q][0]);                                                                 \
                 const float4 b = vload4(lx, &ws[q][0]);                                                                 \
                 const float av[4] = {a.s0, a.s1, a.s2, a.s3}, bv[4] = {b.s0, b.s1, b.s2, b.s3};                         \
