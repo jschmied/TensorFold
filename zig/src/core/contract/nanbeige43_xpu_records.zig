@@ -29,7 +29,8 @@ pub const records = [_]Record{
     rec("nanbeige43 nb_mv_w8", "nb_mv_w8", "nanbeige43", .{ 64, 1, 1 }, 0, 10),
     rec("nanbeige43 nb_mv_head", "nb_mv_head", "nanbeige43", .{ 64, 1, 1 }, 0, 10),
     // the 64 x 64 tile in 16 x 16 items, two 16 x 64 fp32 tiles of local memory
-    built("nanbeige43 nb_gemm_w4", "nb_gemm_w4", "nanbeige43", .{ 16, 16, 1 }, 8192, 10, 8, 0),
+    // the driver spills 1024 bytes of the int4 unpack at SIMD8 (Iris Xe, unroll 16 and 4 alike); prefill only
+    built("nanbeige43 nb_gemm_w4", "nb_gemm_w4", "nanbeige43", .{ 16, 16, 1 }, 8192, 10, 8, 1024),
     built("nanbeige43 nb_gemm_w8", "nb_gemm_w8", "nanbeige43", .{ 16, 16, 1 }, 8192, 10, 8, 0),
     built("nanbeige43 nb_gemm_head", "nb_gemm_head", "nanbeige43", .{ 16, 16, 1 }, 8192, 10, 8, 0),
     built("nanbeige43 nb_rope_store", "nb_rope_store", "nanbeige43", .{ 64, 1, 1 }, 0, 9, 16, 0),
