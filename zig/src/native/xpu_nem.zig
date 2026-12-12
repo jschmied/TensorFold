@@ -1,4 +1,4 @@
-//! Nemotron and LFM3 on the XPU server: their lane host (a family behind the lane core, one stream, host sampling).
+//! Nemotron, LFM3 and Nanbeige4.3-3B on the XPU server: their lane host (lane core, one stream, host sampling).
 const std = @import("std");
 const xpu = @import("xpu");
 const admit = @import("xpu_admit.zig");
@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 pub const has_gemma4 = @import("xpu_engine_options").gemma4;
 
 /// The families this host serves, each a file with its table row, loader and prompt window.
-const specs = if (has_gemma4) .{ @import("xpu_nemotron.zig"), @import("xpu_gemma4.zig"), @import("xpu_lfm3.zig"), @import("xpu_inkling2.zig") } else .{ @import("xpu_nemotron.zig"), @import("xpu_lfm3.zig"), @import("xpu_inkling2.zig") };
+const specs = if (has_gemma4) .{ @import("xpu_nemotron.zig"), @import("xpu_gemma4.zig"), @import("xpu_lfm3.zig"), @import("xpu_inkling2.zig"), @import("xpu_nanbeige43.zig") } else .{ @import("xpu_nemotron.zig"), @import("xpu_lfm3.zig"), @import("xpu_inkling2.zig"), @import("xpu_nanbeige43.zig") };
 
 /// Prompt plus reply tokens when --context names none (and the model's window is larger).
 const default_context: i64 = 32768;
@@ -137,7 +137,8 @@ fn openFamily(comptime S: type, a: Allocator, gpa: Allocator, io: std.Io, o: api
         return null;
     }
     const native = modelContext(a, io, o.dir);
-    const window: i64 = o.context orelse (if (native > 0) @min(native, default_context) else default_context);
+    const fallback: i64 = if (@hasDecl(S, "default_context")) S.default_context else default_context;
+    const window: i64 = o.context orelse (if (native > 0) @min(native, fallback) else fallback);
     if (window <= 0 or (native > 0 and window > native)) {
         problem.* = try std.fmt.allocPrint(a, "--context {d} is outside this model's {d}-token window", .{ window, native });
         return null;
