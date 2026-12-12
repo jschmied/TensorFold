@@ -34,6 +34,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         e.gpa = gpa;
+        e.head = null;
         e.stream = try xpu.Stream.init(ctx);
         errdefer e.stream.deinit();
         e.r = try xpu.rt.Runtime.init(ctx, e.stream);
