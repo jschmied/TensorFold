@@ -1,5 +1,5 @@
 //! Nanbeige4.3-3B's INT4 release on the Intel GPU against the CPU oracle's fixtures: teacher-forced top-1 under the
-//! tie rule, window cuts, prefill, greedy, kept states, shared streams, planted faults, then a 2K prompt's timings.
+// tie rule, window cuts, prefill, greedy, kept states, shared streams, planted faults, then a 2K prompt's timings.
 const std = @import("std");
 const xpu = @import("xpu");
 const nb = @import("nanbeige43_xpu");
@@ -114,11 +114,16 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 4) {
-        std.debug.print("usage: tf-xpu-nanbeige43_fwd-test MODEL_DIR FIXTURE_DIR OUT_DIR [PROMPT_TOKENS]\n", .{});
+        std.debug.print("usage: tf-xpu-nanbeige43_fwd-test MODEL_DIR FIXTURE_DIR OUT_DIR [PROMPT_TOKENS=1984]\n", .{});
         return 2;
     }
     const dir = args[1];
-    const bench_len: usize = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 2000;
+    // the prompt and its 64 decode steps fit the tested context
+    const bench_len: usize = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else model.context_limit - 64;
+    if (bench_len == 0 or bench_len + 64 > model.context_limit) {
+        std.debug.print("PROMPT_TOKENS must be 1..{d}: the prompt and 64 decode steps fit {d} positions\n", .{ model.context_limit - 64, model.context_limit });
+        return 2;
+    }
     try std.Io.Dir.cwd().createDirPath(io, args[3]);
     var r = try rt.open();
     defer r.deinit();
