@@ -24,6 +24,8 @@ pub const ring_size = std.mem.alignForward(usize, window_size + max_block_size, 
 pub const padded_vocab = 201024;
 pub const valid_vocab = 200058;
 pub const taps_n = 4;
+/// Streams one held-block pass encodes together (more held streams take more passes).
+pub const hold_batch = 8;
 
 pub const Config = struct {
     layers: u32 = layers_n,

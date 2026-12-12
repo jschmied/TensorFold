@@ -21,6 +21,7 @@ fn nowMs() f64 {
     return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) * 1e-6;
 }
 const absorb_rows = 256;
+const hold_counts = [_]usize{ 1, 2, 4, 8 }; // streams a hold pass is timed at (capped at those reserved)
 pub const max_chunks = (cfg.window_size + cfg.max_block_size + 127) / 128;
 
 const scratch_fields = [_][]const u8{
@@ -30,8 +31,8 @@ const scratch_fields = [_][]const u8{
 };
 
 pub fn scratchSizesFor(block: usize) [scratch_fields.len]usize {
-    const n = block;
-    const d = n - 1;
+    const n = cfg.hold_batch * block; // a pass's blocks back to back
+    const d = n; // the vocab and selector rows of a whole pass (each block's first row too: one dense pass)
     const a = absorb_rows;
     const bf = 2;
     return .{
@@ -55,8 +56,8 @@ pub fn scratchSizesFor(block: usize) [scratch_fields.len]usize {
         n * cfg.intermediate * bf,
         d * cfg.padded_vocab * bf,
         d * cfg.rank * bf,
-        d * cfg.top_k * 4,
-        d * cfg.top_k * 4,
+        cfg.hold_batch * (block - 1) * cfg.top_k * 4,
+        cfg.hold_batch * (block - 1) * cfg.top_k * 4,
         n * 4,
         a * cfg.hidden * bf,
         a * cfg.hidden * bf,
@@ -206,7 +207,7 @@ pub const Drafter = struct {
     io: std.Io,
     shared: [round_costs.widths.len]lanes.config.Cost = undefined, // the target's verify forwards by total rows
     n_shared: usize = 0, // none timed: shared rounds decode plain
-    hold: [1]lanes.hold_price.HoldCost = undefined, // one stream's block pass, sync and download: holds run serial
+    hold: [hold_counts.len]lanes.hold_price.HoldCost = undefined, // one batched hold pass by streams (to reserved)
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, target: *const engine.Model, target_kernels: *const engine.Kernels, s: cuda.Stream, dir: []const u8) !*Drafter {
         const c = try cfg.readConfig(gpa, io, dir, &target.w.c);
@@ -254,29 +255,35 @@ pub const Drafter = struct {
     fn price(d: *Drafter, streams: u32) !void {
         const n = try round_costs.time(@constCast(d.target), d.target_kernels, d.s, d.io, streams, d.config.block, &d.shared);
         const near = try d.holdMs(1, 0);
-        const full = try d.holdMs(1, cfg.window_size - 1); // the whole sliding window behind the block
-        const two = try d.holdMs(2, cfg.window_size - 1);
-        d.hold = .{.{ .streams = 1, .depth = d.config.block - 1, .ms = full }};
+        for (&d.hold, hold_counts) |*h, k| {
+            const at = @min(k, streams); // past the reserved count: the widest again, a duplicate the price reads alike
+            h.* = .{ .streams = @intCast(at), .depth = d.config.block - 1, .ms = try d.holdMs(at, cfg.window_size - 1) };
+        }
         d.n_shared = n;
-        std.log.info("inkling2 CUDA DFlash2: a held block {d:.2} ms at position 0, {d:.2} at a full window; two {d:.2}", .{ near, full, two });
+        std.log.info("inkling2 CUDA DFlash2: a held block {d:.2} ms at position 0, {d:.2} at a full window; {d} batched {d:.2}", .{ near, d.hold[0].ms, d.hold[3].streams, d.hold[3].ms });
     }
 
-    /// `k` serial held blocks at `anchor` as `holdFn` runs them (block, sync, download each), fastest of three.
+    /// `k` held blocks at `anchor` as `holdFn` runs them (hold_batch a pass, one sync and download each), fastest of 3.
     fn holdMs(d: *Drafter, k: usize, anchor: u64) !f64 {
         defer for (d.lanes[0..k]) |*l| l.*.?.reset();
-        const block = d.config.block;
+        var blocks: [engine.max_slots]Block = undefined;
+        for (blocks[0..k], d.lanes[0..k]) |*b, *l| b.* = .{ .lane = &l.*.?, .pending = 2, .anchor = anchor };
         var best = std.math.inf(f64);
         for (0..4) |run| {
             const started = nowMs();
-            for (d.lanes[0..k]) |*l| {
-                try d.encodeBlock(&l.*.?, 2, anchor);
-                try d.s.synchronize();
-                var seq: [cfg.max_block_size]u32 = undefined;
-                try d.scratch.seq.download(0, std.mem.sliceAsBytes(seq[0..block]));
-            }
+            var seq: [cfg.hold_batch * cfg.max_block_size]u32 = undefined;
+            var at: usize = 0;
+            while (at < k) : (at += cfg.hold_batch) try d.pass(blocks[at..@min(k, at + cfg.hold_batch)], &seq);
             if (run > 0) best = @min(best, nowMs() - started);
         }
         return best;
+    }
+
+    /// One pass of at most hold_batch `blocks`: encoded together, one sync, every walk downloaded at once into `seq`.
+    fn pass(d: *Drafter, blocks: []const Block, seq: *[cfg.hold_batch * cfg.max_block_size]u32) !void {
+        try d.encodeBlocks(blocks);
+        try d.s.synchronize();
+        try d.scratch.seq.download(0, std.mem.sliceAsBytes(seq[0 .. blocks.len * d.config.block]));
     }
 
     pub fn opened(d: *Drafter) Opened {
@@ -398,76 +405,111 @@ pub const Drafter = struct {
         }
     }
 
+    /// A stream's block: its lane, the pending token and the anchor its drafts follow.
+    const Block = struct { lane: *Lane, pending: u32, anchor: u64 };
+
     fn encodeBlock(d: *Drafter, lane: *Lane, pending: u32, anchor: u64) !void {
+        return d.encodeBlocks(&.{.{ .lane = lane, .pending = pending, .anchor = anchor }});
+    }
+
+    /// Blocks back to back: dense and vocab projections once over every row; positions, attention and walks a block.
+    fn encodeBlocks(d: *Drafter, blocks: []const Block) !void {
         const block = d.config.block;
-        if (anchor > std.math.maxInt(u32) - block or lane.from > anchor) return error.DraftContextGap;
+        if (blocks.len == 0 or blocks.len > cfg.hold_batch) return error.DFlash2Shape;
+        const rows = blocks.len * block;
         const s = &d.scratch;
-        var ids: [cfg.max_block_size]u32 = @splat(d.config.mask);
-        ids[0] = pending;
-        try s.ids.uploadAsync(0, std.mem.sliceAsBytes(ids[0..block]), d.s.handle);
-        try s.seq.uploadAsync(0, std.mem.asBytes(&pending), d.s.handle);
-        try ops.embed(&d.kernels, d.s, s.ids.ptr, d.target.w.embed, d.target.w.embed_norm, s.resid.ptr, block, true, &d.config);
-        const lo = @max(lane.from, (anchor + 1) -| cfg.window_size);
-        const retained: u32 = @intCast(anchor - lo);
-        const keys = retained + block;
-        const a: ops.AttendArgs = .{
-            .rows = block,
-            .anchor = @intCast(anchor),
-            .from = @intCast(lane.from),
-            .lo = @intCast(lo),
-            .retained = retained,
-            .keys = keys,
-            .window = cfg.window_size,
-            .ring = cfg.ring_size,
-            .chunks = try ops.chunks(keys),
-            .scale = 1.0 / @sqrt(128.0),
-        };
-        for (d.loaded.activeLayers(), 0..) |layer, i| {
-            try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, layer.in_norm, s.x.ptr, block, i > 0, &d.config);
-            try d.linear(layer.attn_conv.proj, s.x.ptr, s.dyn.ptr, block, cfg.dyn_width, cfg.hidden);
-            try ops.conv(&d.kernels, d.s, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, block, 0, block);
-            try d.linear(layer.q_proj, s.xc.ptr, s.q_raw.ptr, block, cfg.query_width, cfg.hidden);
-            try d.linear(layer.k_proj, s.xc.ptr, s.k_raw.ptr, block, cfg.kv_width, cfg.hidden);
-            try d.linear(layer.v_proj, s.xc.ptr, s.v_raw.ptr, block, cfg.kv_width, cfg.hidden);
-            try ops.blockQkv(&d.kernels, d.s, s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr, layer.q_norm, layer.k_norm, s.q.ptr, s.kb.ptr, s.vb.ptr, anchor, &d.config);
-            try ops.attend(&d.kernels, d.s, s.q.ptr, s.kb.ptr, s.vb.ptr, lane.k[i].ptr, lane.v[i].ptr, s.part.ptr, s.attn.ptr, a, block);
-            try d.linear(layer.o_proj, s.attn.ptr, s.y.ptr, block, cfg.hidden, cfg.query_width);
-            try ops.conv(&d.kernels, d.s, s.y.ptr, s.dyn.ptr, layer.attn_conv.base, s.yc.ptr, block, 1, block);
-            try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, layer.post_norm, s.x.ptr, block, true, &d.config);
-            try d.linear(layer.mlp_conv.proj, s.x.ptr, s.dyn.ptr, block, cfg.dyn_width, cfg.hidden);
-            try ops.conv(&d.kernels, d.s, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, block, 0, block);
-            try d.linear(layer.gate_proj, s.xc.ptr, s.gate.ptr, block, cfg.intermediate, cfg.hidden);
-            try d.linear(layer.up_proj, s.xc.ptr, s.up.ptr, block, cfg.intermediate, cfg.hidden);
-            try ops.silu(&d.kernels, d.s, s.gate.ptr, s.up.ptr, s.act.ptr, @as(usize, block) * cfg.intermediate, block);
-            try d.linear(layer.down_proj, s.act.ptr, s.y.ptr, block, cfg.hidden, cfg.intermediate);
-            try ops.conv(&d.kernels, d.s, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, block, 1, block);
+        var ids: [cfg.hold_batch * cfg.max_block_size]u32 = @splat(d.config.mask);
+        var args: [cfg.hold_batch]ops.AttendArgs = undefined;
+        for (blocks, 0..) |b, i| {
+            if (b.anchor > std.math.maxInt(u32) - block or b.lane.from > b.anchor) return error.DraftContextGap;
+            ids[i * block] = b.pending;
+            const lo = @max(b.lane.from, (b.anchor + 1) -| cfg.window_size);
+            const retained: u32 = @intCast(b.anchor - lo);
+            const keys = retained + block;
+            args[i] = .{
+                .rows = block,
+                .anchor = @intCast(b.anchor),
+                .from = @intCast(b.lane.from),
+                .lo = @intCast(lo),
+                .retained = retained,
+                .keys = keys,
+                .window = cfg.window_size,
+                .ring = cfg.ring_size,
+                .chunks = try ops.chunks(keys),
+                .scale = 1.0 / @sqrt(128.0),
+            };
         }
-        try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, d.loaded.norm, s.x.ptr, block, true, &d.config);
-        const draft_rows = block - 1;
-        const x_draft = s.x.ptr + cfg.hidden * 2;
-        try d.linear(d.target.w.unembed, x_draft, s.logits.ptr, draft_rows, cfg.padded_vocab, cfg.hidden);
-        try d.linear(d.loaded.hidden_proj, x_draft, s.hid.ptr, draft_rows, cfg.rank, cfg.hidden);
-        try ops.topk(&d.kernels, d.s, s.logits.ptr, s.tval.ptr, s.tid.ptr, draft_rows, block);
-        try ops.walk(&d.kernels, d.s, s.tval.ptr, s.tid.ptr, s.hid.ptr, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr, &d.config);
+        try s.ids.uploadAsync(0, std.mem.sliceAsBytes(ids[0..rows]), d.s.handle);
+        try s.seq.uploadAsync(0, std.mem.sliceAsBytes(ids[0..rows]), d.s.handle); // each walk reads its pending first
+        try ops.embed(&d.kernels, d.s, s.ids.ptr, d.target.w.embed, d.target.w.embed_norm, s.resid.ptr, rows, true, &d.config);
+        const q_row = cfg.query_width * 2;
+        const kv_row = cfg.kv_width * 2;
+        const part_row = cfg.q_heads * max_chunks * 132 * 4;
+        for (d.loaded.activeLayers(), 0..) |layer, li| {
+            try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, layer.in_norm, s.x.ptr, rows, li > 0, &d.config);
+            try d.linear(layer.attn_conv.proj, s.x.ptr, s.dyn.ptr, rows, cfg.dyn_width, cfg.hidden);
+            try ops.conv(&d.kernels, d.s, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, rows, 0, block);
+            try d.linear(layer.q_proj, s.xc.ptr, s.q_raw.ptr, rows, cfg.query_width, cfg.hidden);
+            try d.linear(layer.k_proj, s.xc.ptr, s.k_raw.ptr, rows, cfg.kv_width, cfg.hidden);
+            try d.linear(layer.v_proj, s.xc.ptr, s.v_raw.ptr, rows, cfg.kv_width, cfg.hidden);
+            for (blocks, args[0..blocks.len], 0..) |b, a, i| {
+                const r = i * block;
+                try ops.blockQkv(&d.kernels, d.s, s.q_raw.ptr + r * q_row, s.k_raw.ptr + r * kv_row, s.v_raw.ptr + r * kv_row, layer.q_norm, layer.k_norm, s.q.ptr + r * q_row, s.kb.ptr + r * kv_row, s.vb.ptr + r * kv_row, b.anchor, &d.config);
+                try ops.attend(&d.kernels, d.s, s.q.ptr + r * q_row, s.kb.ptr + r * kv_row, s.vb.ptr + r * kv_row, b.lane.k[li].ptr, b.lane.v[li].ptr, s.part.ptr + r * part_row, s.attn.ptr + r * q_row, a, block);
+            }
+            try d.linear(layer.o_proj, s.attn.ptr, s.y.ptr, rows, cfg.hidden, cfg.query_width);
+            try ops.conv(&d.kernels, d.s, s.y.ptr, s.dyn.ptr, layer.attn_conv.base, s.yc.ptr, rows, 1, block);
+            try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, layer.post_norm, s.x.ptr, rows, true, &d.config);
+            try d.linear(layer.mlp_conv.proj, s.x.ptr, s.dyn.ptr, rows, cfg.dyn_width, cfg.hidden);
+            try ops.conv(&d.kernels, d.s, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, rows, 0, block);
+            try d.linear(layer.gate_proj, s.xc.ptr, s.gate.ptr, rows, cfg.intermediate, cfg.hidden);
+            try d.linear(layer.up_proj, s.xc.ptr, s.up.ptr, rows, cfg.intermediate, cfg.hidden);
+            try ops.silu(&d.kernels, d.s, s.gate.ptr, s.up.ptr, s.act.ptr, rows * cfg.intermediate, block);
+            try d.linear(layer.down_proj, s.act.ptr, s.y.ptr, rows, cfg.hidden, cfg.intermediate);
+            try ops.conv(&d.kernels, d.s, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, rows, 1, block);
+        }
+        try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, d.loaded.norm, s.x.ptr, rows, true, &d.config);
+        if (blocks.len == 1) { // one block: its draft rows alone, as before
+            const x_draft = s.x.ptr + cfg.hidden * 2;
+            try d.linear(d.target.w.unembed, x_draft, s.logits.ptr, block - 1, cfg.padded_vocab, cfg.hidden);
+            try d.linear(d.loaded.hidden_proj, x_draft, s.hid.ptr, block - 1, cfg.rank, cfg.hidden);
+            try ops.topk(&d.kernels, d.s, s.logits.ptr, s.tval.ptr, s.tid.ptr, block - 1, block);
+            return ops.walk(&d.kernels, d.s, s.tval.ptr, s.tid.ptr, s.hid.ptr, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr, &d.config);
+        }
+        try d.linear(d.target.w.unembed, s.x.ptr, s.logits.ptr, rows, cfg.padded_vocab, cfg.hidden);
+        try d.linear(d.loaded.hidden_proj, s.x.ptr, s.hid.ptr, rows, cfg.rank, cfg.hidden);
+        const cand = (block - 1) * cfg.top_k * 4;
+        for (0..blocks.len) |i| {
+            const r = i * block + 1; // the block's first draft row
+            try ops.topk(&d.kernels, d.s, s.logits.ptr + r * cfg.padded_vocab * 2, s.tval.ptr + i * cand, s.tid.ptr + i * cand, block - 1, block);
+            try ops.walk(&d.kernels, d.s, s.tval.ptr + i * cand, s.tid.ptr + i * cand, s.hid.ptr + r * cfg.rank * 2, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr + i * block * 4, &d.config);
+        }
     }
 
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
         const d = cast(ptr);
         const block = d.config.block;
-        for (items) |item| {
-            const lane = try d.laneFor(item.stream);
-            if (item.depth == 0 or item.position == 0) return error.DraftDepth;
-            const anchor = item.position - 1;
-            if (lane.end != anchor) return error.DraftContextGap;
-            if (item.pending >= cfg.valid_vocab) return error.DraftToken;
-            const depth: usize = @min(item.depth, block - 1);
-            try d.encodeBlock(lane, item.pending, anchor);
-            try d.s.synchronize();
-            var seq: [cfg.max_block_size]u32 = undefined;
-            try d.scratch.seq.download(0, std.mem.sliceAsBytes(seq[0..block]));
-            for (seq[1..][0..depth]) |token| if (token >= cfg.valid_vocab) return error.DraftNonfinite;
-            @memcpy(lane.held[0..depth], seq[1..][0..depth]);
-            lane.held_len = @intCast(depth);
+        var at: usize = 0;
+        while (at < items.len) : (at += cfg.hold_batch) {
+            const batch = items[at..@min(items.len, at + cfg.hold_batch)];
+            var blocks: [cfg.hold_batch]Block = undefined;
+            for (batch, blocks[0..batch.len]) |item, *b| { // every refusal before any launch
+                const lane = try d.laneFor(item.stream);
+                if (item.depth == 0 or item.position == 0) return error.DraftDepth;
+                const anchor = item.position - 1;
+                if (lane.end != anchor) return error.DraftContextGap;
+                if (item.pending >= cfg.valid_vocab) return error.DraftToken;
+                b.* = .{ .lane = lane, .pending = item.pending, .anchor = anchor };
+            }
+            var seq: [cfg.hold_batch * cfg.max_block_size]u32 = undefined;
+            try d.pass(blocks[0..batch.len], &seq);
+            for (batch, blocks[0..batch.len], 0..) |item, b, i| {
+                const depth: usize = @min(item.depth, block - 1);
+                const walk = seq[i * block + 1 ..][0..depth];
+                for (walk) |token| if (token >= cfg.valid_vocab) return error.DraftNonfinite;
+                @memcpy(b.lane.held[0..depth], walk);
+                b.lane.held_len = @intCast(depth);
+            }
         }
     }
 

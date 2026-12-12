@@ -125,10 +125,12 @@ test "DFlash2 CUDA shared rounds are priced by the target's timed rows and a ser
     try std.testing.expect(!opened.shared_heads and opened.allocate_shared_drafts and opened.drafts == 7);
     for (&d.shared, round_costs.widths) |*c, w| c.* = .{ .width = w, .ms = 40 + @as(f64, @floatFromInt(w)) };
     d.n_shared = round_costs.widthsFor(4, cfg.block_size);
-    d.hold = .{.{ .streams = 1, .depth = 7, .ms = 7.9 }};
+    d.hold = .{ .{ .streams = 1, .depth = 7, .ms = 7.9 }, .{ .streams = 2, .depth = 7, .ms = 8.6 }, .{ .streams = 4, .depth = 7, .ms = 9.8 }, .{ .streams = 4, .depth = 7, .ms = 9.8 } };
     const m = wrapped.facts(target_facts); // the host's reserve wraps the target's own facts again
-    try std.testing.expect(m.shared_heads and m.limit_shared_drafts and m.hold_costs.len == 1 and m.window_costs.len == 0);
-    try std.testing.expectEqual(@as(f64, 4 * 7.9), lanes.hold_price.holdMs(m.hold_costs, 4, 3)); // serial: a block each
+    try std.testing.expect(m.shared_heads and m.limit_shared_drafts and m.hold_costs.len == 4 and m.window_costs.len == 0);
+    // one batched pass: the timed count's price, between counts linear, past the widest reserved by its slope
+    try std.testing.expectEqual(@as(f64, 9.8), lanes.hold_price.holdMs(m.hold_costs, 4, 3));
+    try std.testing.expectApproxEqAbs(@as(f64, 9.2), lanes.hold_price.holdMs(m.hold_costs, 3, 7), 1e-9);
     var c = try lanes.Config.init(a, m, 8, 7);
     defer c.deinit(a);
     try std.testing.expectEqual(@as(?f64, 72), c.shared_costs.get(32)); // shared rounds priced
