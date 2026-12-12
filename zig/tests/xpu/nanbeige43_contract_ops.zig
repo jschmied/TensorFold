@@ -34,7 +34,7 @@ pub const Rope = struct {
     shape: c.Shape = undefined,
     qkv: []u16 = &.{},
     inv: [HD / 2]f32 = undefined,
-    bufs: [5]?*anyopaque = undefined,
+    bufs: [7]?*anyopaque = undefined,
 
     pub fn spec(pos0: u32) c.Spec {
         // a small odd pass; a decode row (48 q heads on 8); a prompt window
@@ -84,15 +84,30 @@ pub const Rope = struct {
         t.bufs[2] = try t.rig.output(r * shape.n * HD * 2);
         t.bufs[3] = try t.rig.output(r * kvd * 2);
         t.bufs[4] = try t.rig.output(r * kvd * 2);
+        // the caches themselves, slots 0 .. pos0 + rows (one past): the k and v outputs are their written rows
+        t.bufs[5] = try t.rig.scratch(t.slots() * kvd * 2);
+        t.bufs[6] = try t.rig.scratch(t.slots() * kvd * 2);
         return true;
+    }
+
+    fn slots(t: *const Rope) usize {
+        return t.pos0 + t.shape.rows + 1;
     }
 
     pub fn run(t: *Rope) !void {
         const s = t.shape;
         const b = t.bufs;
-        // the caches as the kernel addresses them: slot pos0 is the first byte of each output
-        const back = @as(usize, t.pos0) * s.k * HD * 2;
-        try t.rig.launch(t.k, .{ u(s.n + 3 * s.k), u(s.rows), 1 }, .{ b[0], u(t.width()), b[2], @as(?*anyopaque, @ptrFromInt(@intFromPtr(b[3]) - back)), @as(?*anyopaque, @ptrFromInt(@intFromPtr(b[4]) - back)), b[1], u(s.n), u(s.k), t.pos0 });
+        try t.rig.launch(t.k, .{ u(s.n + 3 * s.k), u(s.rows), 1 }, .{ b[0], u(t.width()), b[2], b[5], b[6], b[1], u(s.n), u(s.k), t.pos0 });
+        // rows pos0 .. pos0 + rows into the outputs; every other slot must still hold the scratch's zeros
+        const kvd = s.k * HD * 2;
+        for ([2]usize{ 5, 6 }, [2]usize{ 3, 4 }) |cache, out| {
+            const all = try t.a.dupe(u8, try t.rig.bytes(b[cache], t.slots() * kvd));
+            defer t.a.free(all);
+            const live = all[t.pos0 * kvd ..][0 .. s.rows * kvd];
+            for (all[0 .. t.pos0 * kvd]) |v| if (v != 0) return error.RopeWroteBeforeItsRows;
+            for (all[(t.pos0 + s.rows) * kvd ..]) |v| if (v != 0) return error.RopeWroteAfterItsRows;
+            try t.rig.put(b[out], live);
+        }
     }
 
     pub fn count(t: *Rope) usize {

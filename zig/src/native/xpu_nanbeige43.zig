@@ -43,10 +43,14 @@ pub fn explain(err: anyerror) ?[]const u8 {
 /// config.json's admission and the context, before the driver opens; null when the checkpoint is served.
 pub fn refuse(a: Allocator, io: std.Io, o: api.Open) ?[]const u8 {
     if (o.context) |w| if (w > nb.model.context_limit) return explain(error.NanbeigeContext);
-    var storage = nb.config.read(a, io, o.dir) catch |e| {
-        if (explain(e)) |why| return why;
-        return std.fmt.allocPrint(a, "Nanbeige4.3-3B: cannot read {s}/config.json ({s})", .{ o.dir, @errorName(e) }) catch "Nanbeige4.3-3B: no config.json";
-    };
+    const cannot = "Nanbeige4.3-3B: cannot read config.json";
+    const path = std.fs.path.join(a, &.{ o.dir, "config.json" }) catch return cannot;
+    defer a.free(path);
+    const json = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return cannot;
+    defer a.free(json);
+    // admission without its log line: a refusal here is the answer, not an error
+    var detail: nb.config.Why = .{};
+    var storage = nb.config.admit(a, json, &detail) catch |e| return explain(e) orelse cannot;
     defer storage.deinit();
     if (storage != .pack_quantized) return explain(error.NanbeigeXpuFormat);
     return null;

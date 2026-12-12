@@ -1,6 +1,8 @@
 //! The official 4.3-3B text checkpoints admitted by the GB10 recipe: the BF16 release and the INT4 release.
 const std = @import("std");
 const pq = @import("core").quant.pack_quantized;
+/// Why an admission refused, filled by `admit`.
+pub const Why = pq.Why;
 
 pub const hidden = 3072;
 pub const intermediate = 10752;
