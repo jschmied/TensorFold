@@ -58,8 +58,8 @@ pub const Proj = struct {
         };
         if (one_row) {
             sp.replaces = "the window kernel at each row";
-            // 4 outputs a work-group; a lane takes every 16th block of 64, so k past 1,024 leaves lanes idle
-            sp.tiles = .{ .{ .size = 1, .min = 1 }, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 1024, .step = if (fmt == .w8) 128 else 64, .min = 64 } };
+            // 16 outputs a work-group, 4 a sub-group; a lane takes every 16th block of 64 (k past 1,024 idles lanes)
+            sp.tiles = .{ .{ .size = 1, .min = 1 }, .{ .size = 16, .step = 8, .min = 8 }, .{ .size = 1024, .step = if (fmt == .w8) 128 else 64, .min = 64 } };
         }
         return sp;
     }
@@ -199,7 +199,7 @@ pub const Proj = struct {
     fn launch(t: *Proj, k: xpu.Kernel, one_row: bool, y: ?*anyopaque) !void {
         const s = t.shape;
         const b = t.bufs;
-        const groups: [3]u32 = if (one_row) .{ u((s.n + 3) / 4), u(s.rows), 1 } else .{ u((s.n + 63) / 64), u((s.rows + 63) / 64), 1 };
+        const groups: [3]u32 = if (one_row) .{ u((s.n + 15) / 16), u(s.rows), 1 } else .{ u((s.n + 63) / 64), u((s.rows + 63) / 64), 1 };
         try t.rig.launch(k, groups, .{ b[0], b[1], b[2], b[3], y, u(s.k), u(s.n), u(s.rows), u(s.n), @as(u32, 0) });
     }
 

@@ -28,7 +28,7 @@ pub const controls = [_]Control{
     .{ .name = "w4_zero_nibble", .image = "nanbeige43", .edits = &.{.{ ">> (4 * (o % 8))) & 15u);", ">> (4 * (7 - o % 8))) & 15u);" }} },
     .{ .name = "w4_code_offset", .image = "nanbeige43", .edits = &.{.{ "bfr((float)((int)(word & 15u) - zp) * sc)", "bfr((float)((int)(word & 15u) - 8 - zp) * sc)" }} },
     .{ .name = "w8_unsigned", .image = "nanbeige43", .edits = &.{.{ "bfr((float)((int)(word & 255u) - 128) * sc)", "bfr((float)((int)(word & 255u)) * sc)" }} },
-    .{ .name = "mv_blocks_reversed", .image = "nanbeige43", .edits = &.{.{ "acc += sub_group_broadcast(part, j);", "acc += sub_group_broadcast(part, live - 1 - j);" }} },
+    .{ .name = "mv_blocks_reversed", .image = "nanbeige43", .edits = &.{.{ "acc[q] += sub_group_broadcast(part[q], j);", "acc[q] += sub_group_broadcast(part[q], live - 1 - j);" }} },
     .{ .name = "head_pairs_swapped", .image = "nanbeige43", .edits = &.{.{ "    return (float4)(bf(v.s0), bf(v.s1), bf(v.s2), bf(v.s3));", "    return (float4)(bf(v.s1), bf(v.s0), bf(v.s3), bf(v.s2));" }} },
     .{ .name = "rope_turns_back", .image = "nanbeige43", .edits = &.{.{ "dst[i] = to_bf(bfr(a * c) + bfr(-b * s));", "dst[i] = to_bf(bfr(a * c) + bfr(b * s));" }} },
     .{ .name = "rope_k_angle_row", .image = "nanbeige43", .edits = &.{.{ "kc + ((ulong)p * nkv + h) * HD, inv, p);", "kc + ((ulong)p * nkv + h) * HD, inv, r);" }} },

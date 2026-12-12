@@ -327,7 +327,7 @@ pub const Model = struct {
     /// y[r * ldy + y_off + o] = x[r] . W[o] for `rows` rows: the one-row kernel or the window's, the same bits.
     fn proj(m: *Model, p: Proj, x: Buf, y: Buf, rows: u32, ldy: u32, y_off: u32) !void {
         const i = @backingInt(p.kind);
-        if (rows == 1) return run(&m.k.mv[i], .{ (p.n + 3) / 4, 1, 1 }, .{ p.w, p.s, p.z, x, y, p.k, p.n, rows, ldy, y_off });
+        if (rows == 1) return run(&m.k.mv[i], .{ (p.n + 15) / 16, 1, 1 }, .{ p.w, p.s, p.z, x, y, p.k, p.n, rows, ldy, y_off });
         try run(&m.k.gemm[i], .{ (p.n + 63) / 64, (rows + 63) / 64, 1 }, .{ p.w, p.s, p.z, x, y, p.k, p.n, rows, ldy, y_off });
     }
 
@@ -421,13 +421,13 @@ pub const Model = struct {
         switch (out) {
             .none => {},
             .last => {
-                try run(&m.k.mv_head, .{ V / 4, 1, 1 }, .{ m.head, m.head, m.head, from(s.xn, (n - 1) * H * 2), s.logits, H, V, @as(u32, 1), V, @as(u32, 0) });
+                try run(&m.k.mv_head, .{ V / 16, 1, 1 }, .{ m.head, m.head, m.head, from(s.xn, (n - 1) * H * 2), s.logits, H, V, @as(u32, 1), V, @as(u32, 0) });
                 try run(&m.k.am_part, .{ argmax_parts, 1, 1 }, .{ s.logits, s.am_scratch, V, per });
                 try run(&m.k.am_fin, .{ 1, 1, 1 }, .{ s.am_scratch, s.am_out, argmax_parts });
             },
             .rows => {
                 const k = if (n == 1) &m.k.mv_head else &m.k.gemm_head;
-                const groups: [3]u32 = if (n == 1) .{ V / 4, 1, 1 } else .{ V / 64, (n + 63) / 64, 1 };
+                const groups: [3]u32 = if (n == 1) .{ V / 16, 1, 1 } else .{ V / 64, (n + 63) / 64, 1 };
                 try run(k, groups, .{ m.head, m.head, m.head, s.xn, s.logits, H, V, n, V, @as(u32, 0) });
                 try run(&m.k.am_part, .{ argmax_parts, n, 1 }, .{ s.logits, s.am_scratch, V, per });
                 try run(&m.k.am_fin, .{ n, 1, 1 }, .{ s.am_scratch, s.am_out, argmax_parts });

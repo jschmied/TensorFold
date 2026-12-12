@@ -36,78 +36,98 @@ inline float4 bf_at(__global const uint *w, __global const ushort *s, __global c
     return (float4)(bf(v.s0), bf(v.s1), bf(v.s2), bf(v.s3));
 }
 
-// One lane's 64-wide block b of output o against x row xr, k in order, each a whole-block vector load (coalesced).
+// One lane's 64-wide block b of outputs o .. o + 3 against x row xr, k in order: each output's chain is its own (four
+// independent chains a lane), each block one vector load a row, so a sub-group's 16 blocks are one contiguous read.
 inline float w4v(uint word, uint e, int zp, float sc) {
     return bfr((float)((int)((word >> (4u * e)) & 15u) - zp) * sc);
 }
-inline float dot_w4(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint b, uint K,
-                    __global const ushort *xr) {
+inline void dot_w4(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint b, uint K,
+                   __global const ushort *xr, float *p) {
     const uint G = K / 32;
-    const uint8 c8 = vload8(0, w + (ulong)o * (K / 8) + b * 8);
-    const uint2 zw = vload2(0, z + (ulong)(o / 8) * G + b * 2);
-    const ushort2 s2 = vload2(0, s + (ulong)o * G + b * 2);
-    const uint cw[8] = {c8.s0, c8.s1, c8.s2, c8.s3, c8.s4, c8.s5, c8.s6, c8.s7};
-    const int z0 = (int)((zw.s0 >> (4u * (o & 7u))) & 15u), z1 = (int)((zw.s1 >> (4u * (o & 7u))) & 15u);
-    const float s0 = bf(s2.s0), s1 = bf(s2.s1);
-    float part = 0.0f;
+    uint cw[4][8];
+    int zp[4][2];
+    float sc[4][2];
+    _Pragma("unroll") for (uint r = 0; r < 4; r++) {
+        const uint8 c8 = vload8(0, w + (ulong)(o + r) * (K / 8) + b * 8);
+        const uint2 zw = vload2(0, z + (ulong)((o + r) / 8) * G + b * 2);
+        const ushort2 s2 = vload2(0, s + (ulong)(o + r) * G + b * 2);
+        cw[r][0] = c8.s0, cw[r][1] = c8.s1, cw[r][2] = c8.s2, cw[r][3] = c8.s3;
+        cw[r][4] = c8.s4, cw[r][5] = c8.s5, cw[r][6] = c8.s6, cw[r][7] = c8.s7;
+        zp[r][0] = (int)((zw.s0 >> (4u * ((o + r) & 7u))) & 15u), zp[r][1] = (int)((zw.s1 >> (4u * ((o + r) & 7u))) & 15u);
+        sc[r][0] = bf(s2.s0), sc[r][1] = bf(s2.s1);
+        p[r] = 0.0f;
+    }
     _Pragma("unroll") for (uint i = 0; i < 8; i++) {
         const ushort8 xv = vload8(0, xr + b * 64 + i * 8);
-        const ushort xs[8] = {xv.s0, xv.s1, xv.s2, xv.s3, xv.s4, xv.s5, xv.s6, xv.s7};
-        const int zp = i < 4 ? z0 : z1;
-        const float sc = i < 4 ? s0 : s1;
-        _Pragma("unroll") for (uint e = 0; e < 8; e++) part = fma(bf(xs[e]), w4v(cw[i], e, zp, sc), part);
+        const float xs[8] = {bf(xv.s0), bf(xv.s1), bf(xv.s2), bf(xv.s3), bf(xv.s4), bf(xv.s5), bf(xv.s6), bf(xv.s7)};
+        _Pragma("unroll") for (uint e = 0; e < 8; e++)
+            _Pragma("unroll") for (uint r = 0; r < 4; r++) p[r] = fma(xs[e], w4v(cw[r][i], e, zp[r][i / 4], sc[r][i / 4]), p[r]);
     }
-    return part;
 }
 
-inline float dot_w8(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint b, uint K,
-                    __global const ushort *xr) {
-    const uint16 c16 = vload16(0, w + (ulong)o * (K / 4) + b * 16);
-    const uint cw[16] = {c16.s0, c16.s1, c16.s2, c16.s3, c16.s4, c16.s5, c16.s6, c16.s7,
-                         c16.s8, c16.s9, c16.sa, c16.sb, c16.sc, c16.sd, c16.se, c16.sf};
-    const float sc = bf(s[(ulong)o * (K / 128) + b / 2]);
-    float part = 0.0f;
-    _Pragma("unroll") for (uint i = 0; i < 16; i++) {
-        const ushort4 xv = vload4(0, xr + b * 64 + i * 4);
-        const ushort xs[4] = {xv.s0, xv.s1, xv.s2, xv.s3};
-        _Pragma("unroll") for (uint e = 0; e < 4; e++)
-            part = fma(bf(xs[e]), bfr((float)((int)((cw[i] >> (8u * e)) & 255u) - 128) * sc), part);
+inline void dot_w8(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint b, uint K,
+                   __global const ushort *xr, float *p) {
+    _Pragma("unroll") for (uint r = 0; r < 4; r++) p[r] = 0.0f;
+    _Pragma("unroll") for (uint h = 0; h < 2; h++) {
+        uint cw[4][8];
+        float sc[4];
+        _Pragma("unroll") for (uint r = 0; r < 4; r++) {
+            const uint8 c8 = vload8(0, w + (ulong)(o + r) * (K / 4) + b * 16 + h * 8);
+            cw[r][0] = c8.s0, cw[r][1] = c8.s1, cw[r][2] = c8.s2, cw[r][3] = c8.s3;
+            cw[r][4] = c8.s4, cw[r][5] = c8.s5, cw[r][6] = c8.s6, cw[r][7] = c8.s7;
+            sc[r] = bf(s[(ulong)(o + r) * (K / 128) + b / 2]);
+        }
+        _Pragma("unroll") for (uint i = 0; i < 8; i++) {
+            const ushort4 xv = vload4(0, xr + b * 64 + h * 32 + i * 4);
+            const float xs[4] = {bf(xv.s0), bf(xv.s1), bf(xv.s2), bf(xv.s3)};
+            _Pragma("unroll") for (uint e = 0; e < 4; e++)
+                _Pragma("unroll") for (uint r = 0; r < 4; r++)
+                    p[r] = fma(xs[e], bfr((float)((int)((cw[r][i] >> (8u * e)) & 255u) - 128) * sc[r]), p[r]);
+        }
     }
-    return part;
 }
 
-inline float dot_bf(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint b, uint K,
-                    __global const ushort *xr) {
-    __global const ushort *wr = (__global const ushort *)w + (ulong)o * K + b * 64;
-    float part = 0.0f;
+inline void dot_bf(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint b, uint K,
+                   __global const ushort *xr, float *p) {
+    _Pragma("unroll") for (uint r = 0; r < 4; r++) p[r] = 0.0f;
     _Pragma("unroll") for (uint i = 0; i < 8; i++) {
-        const ushort8 wv = vload8(i, wr), xv = vload8(0, xr + b * 64 + i * 8);
-        const ushort ws[8] = {wv.s0, wv.s1, wv.s2, wv.s3, wv.s4, wv.s5, wv.s6, wv.s7};
-        const ushort xs[8] = {xv.s0, xv.s1, xv.s2, xv.s3, xv.s4, xv.s5, xv.s6, xv.s7};
-        _Pragma("unroll") for (uint e = 0; e < 8; e++) part = fma(bf(xs[e]), bf(ws[e]), part);
+        const ushort8 xv = vload8(0, xr + b * 64 + i * 8);
+        const float xs[8] = {bf(xv.s0), bf(xv.s1), bf(xv.s2), bf(xv.s3), bf(xv.s4), bf(xv.s5), bf(xv.s6), bf(xv.s7)};
+        _Pragma("unroll") for (uint r = 0; r < 4; r++) {
+            const ushort8 wv = vload8(i, (__global const ushort *)w + (ulong)(o + r) * K + b * 64);
+            const float ws[8] = {bf(wv.s0), bf(wv.s1), bf(wv.s2), bf(wv.s3), bf(wv.s4), bf(wv.s5), bf(wv.s6), bf(wv.s7)};
+            _Pragma("unroll") for (uint e = 0; e < 8; e++) p[r] = fma(xs[e], ws[e], p[r]);
+        }
     }
-    return part;
 }
 
 // Both kernels: an fma chain over each 64-wide k block, blocks added in order; a row's bits match in any window.
 
-// y[r * ldy + y_off + o] = x[r] . W[o]; grid ((N + 3) / 4, rows), a sub-group an output, lane l blocks l, l + 16, ...
+// y[r * ldy + y_off + o] = x[r] . W[o], N >= 4; grid ((N + 15) / 16, rows): 4 outputs a sub-group (the last four of N
+// at the tail), lane l blocks l, l + 16, ...
 #define NB_MV(NAME, DOT, YT, ST)                                                                                        \
     __attribute__((reqd_work_group_size(64, 1, 1))) __attribute__((intel_reqd_sub_group_size(16))) __kernel void NAME( \
         __global const uint *w, __global const ushort *s, __global const uint *z, __global const ushort *x,           \
         __global YT *y, uint K, uint N, uint M, uint ldy, uint y_off) {                                                 \
-        const uint o = get_group_id(0) * 4 + get_sub_group_id(), lane = get_sub_group_local_id(), r = get_group_id(1); \
+        const uint o = (get_group_id(0) * 4 + get_sub_group_id()) * 4, lane = get_sub_group_local_id();                \
+        const uint r = get_group_id(1);                                                                                 \
         if (o >= N || r >= M) return;                                                                                   \
+        const uint oo = min(o, N - 4);                                                                                  \
         __global const ushort *xr = x + (ulong)r * K;                                                                   \
         const uint blocks = K / 64;                                                                                     \
-        float acc = 0.0f;                                                                                               \
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                                        \
         for (uint b0 = 0; b0 < blocks; b0 += 16) {                                                                      \
             const uint b = b0 + lane;                                                                                   \
-            const float part = b < blocks ? DOT(w, s, z, o, b, K, xr) : 0.0f;                                           \
+            float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                                   \
+            if (b < blocks) DOT(w, s, z, oo, b, K, xr, part);                                                           \
             const uint live = min(16u, blocks - b0);                                                                    \
-            for (uint j = 0; j < live; j++) acc += sub_group_broadcast(part, j);                                        \
+            for (uint j = 0; j < live; j++)                                                                             \
+                for (uint q = 0; q < 4; q++) acc[q] += sub_group_broadcast(part[q], j);                                 \
         }                                                                                                               \
-        if (lane == 0) y[(ulong)r * ldy + y_off + o] = ST(acc);                                                         \
+        if (lane < 4 && o + lane < N) {                                                                                 \
+            const uint q = o + lane - oo;                                                                               \
+            y[(ulong)r * ldy + y_off + o + lane] = ST(q == 0 ? acc[0] : q == 1 ? acc[1] : q == 2 ? acc[2] : acc[3]);    \
+        }                                                                                                               \
     }
 
 // The same sums for a window: a 64 x 64 tile of y in 16 x 16 items of 4 x 4, 16 k a step through local memory.
