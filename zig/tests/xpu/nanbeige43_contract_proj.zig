@@ -1,5 +1,4 @@
-//! nanbeige43.cl's projections under the contract (int4 g32, int8 g128, bf16 head): window kernel against float64,
-// the one-row kernel against the window kernel's bits at each row.
+//! nanbeige43.cl's projections under the contract: window kernels against float64, one-row kernels against their bits.
 const std = @import("std");
 const xpu = @import("xpu");
 const core = @import("core");

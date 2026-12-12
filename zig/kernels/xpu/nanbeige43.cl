@@ -13,8 +13,7 @@ inline float bfr(float f) { return bf(to_bf(f)); }
 
 // int4 g32 asymmetric weights k .. k + 3 of output o (k % 4 == 0) as decompressed: bf16((q - z) * scale) in fp32.
 inline float4 w4_at(__global const uint *w, __global const ushort *s, __global const uint *z, uint o, uint k, uint K) {
-    /* codes [N][K / 8], nibble e of a word is input 8w + e; scales [N][K / 32]; zero points [N / 8][K / 32], nibble
-       o % 8 of word [o / 8][g]. Both fields are stored + 8, so q - z is raw - raw. */
+    // codes [N][K/8] (nibble e = input 8w+e), scales [N][K/32], zeros [N/8][K/32] (nibble o%8); both stored +8
     const uint G = K / 32, g = k / 32;
     const uint word = w[(ulong)o * (K / 8) + k / 8] >> (4 * (k % 8));
     const int zp = (int)((z[(ulong)(o / 8) * G + g] >> (4 * (o % 8))) & 15u);
@@ -37,8 +36,7 @@ inline float4 bf_at(__global const uint *w, __global const ushort *s, __global c
     return (float4)(bf(v.s0), bf(v.s1), bf(v.s2), bf(v.s3));
 }
 
-/* Every projection's sum, in both kernels below: an fma chain over each 64-wide block of k in order, the blocks added
-   in order. So a row's bits are the same in a window of any rows and in the one-row kernel (K % 64 == 0). */
+// Both kernels: an fma chain over each 64-wide k block, blocks added in order; a row's bits match in any window.
 
 // y[r * ldy + y_off + o] = x[r] . W[o]; grid ((N + 3) / 4, rows), a sub-group an output, lane l blocks l, l + 16, ...
 #define NB_MV(NAME, AT, YT, ST)                                                                                         \

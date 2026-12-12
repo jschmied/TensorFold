@@ -1,5 +1,4 @@
-//! Nanbeige4.3-3B's INT4 release on the Intel GPU against the CPU oracle's fixtures: teacher-forced top-1 under the
-// tie rule, window cuts, prefill, greedy, kept states, shared streams, planted faults, then a 2K prompt's timings.
+//! Nanbeige4.3-3B INT4 on the Intel GPU against the oracle's fixtures: forced top-1, cuts, states, plants, 2K timings.
 const std = @import("std");
 const xpu = @import("xpu");
 const nb = @import("nanbeige43_xpu");
@@ -37,8 +36,7 @@ fn step(x: f64) f64 {
     return std.math.pow(f64, 2, @floor(std.math.log2(@max(@abs(x), std.math.floatMin(f64)))) - 7);
 }
 
-/// The clear top-1 misses against the fixture: ties go to the lower id, a miss is exempt only when both sides name
-// the same two contenders and both margins are within one BF16 step (tf_compare.py's rule).
+/// Clear top-1 misses; ties go to the lower id, a miss with the same two contenders within one BF16 step is exempt.
 fn tieRule(label: []const u8, cs: Case, logits: []const f32) usize {
     var strict: usize = 0;
     var tie: usize = 0;

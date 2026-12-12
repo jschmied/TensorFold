@@ -159,8 +159,7 @@ pub const Model = struct {
         return b;
     }
 
-    /// The INT4 release in `dir`, every tensor checked before any device byte: `cap` positions a stream, windows
-    // of at most `max_rows` rows, every row's logits for at most `logit_rows`.
+    /// The INT4 release in `dir`, checked before any device byte; `cap` positions, `max_rows` and `logit_rows` rows.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *rt.Runtime, dir: []const u8, cap: u32, max_rows: u32, logit_rows: u32) !Model {
         if (max_rows == 0 or max_rows > 256 or cap < max_rows or logit_rows < window_rows or logit_rows > max_rows) return error.Invalid;
         if (cap > context_limit) return error.NanbeigeContext;
