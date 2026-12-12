@@ -36,7 +36,8 @@ pub fn explain(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NanbeigeXpuFormat, error.NanbeigeRequiresBf16 => "Nanbeige4.3-3B on the Intel GPU reads its INT4 release only " ++
             "(compressed-tensors int4 g32 asymmetric with int8 g128 symmetric modules); its BF16 release does not fit",
-        error.NanbeigeContext => std.fmt.comptimePrint("Nanbeige4.3-3B on the Intel GPU supports --context up to {d}", .{nb.model.context_limit}),
+        error.NanbeigeContext => std.fmt.comptimePrint("Nanbeige4.3-3B on the Intel GPU supports --context from {d} (a prompt window) " ++
+            "up to {d}", .{ nb.engine.prompt_rows, nb.model.context_limit }),
         error.NanbeigeQuantization, error.UnsupportedQuantization => "Nanbeige4.3-3B on the Intel GPU reads its INT4 release's " ++
             "compressed-tensors pack-quantized int4 g32 asymmetric and int8 g128 symmetric weights only",
         error.BadNanbeigeConfig, error.UnsupportedNanbeigeConfig => "expected the official Nanbeige4.3-3B two-pass config",
@@ -48,7 +49,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
 
 /// config.json's admission and the context, before the driver opens; null when the checkpoint is served.
 pub fn refuse(a: Allocator, io: std.Io, o: api.Open) ?[]const u8 {
-    if (o.context) |w| if (w > nb.model.context_limit) return explain(error.NanbeigeContext);
+    if (o.context) |w| if (w > nb.model.context_limit or w < nb.engine.prompt_rows) return explain(error.NanbeigeContext);
     if (o.drafter != null) return "Nanbeige4.3-3B on the Intel GPU drafts with the lane core's copies only: --drafter is not supported";
     if (o.kv8) return "Nanbeige4.3-3B on the Intel GPU keeps BF16 KV: --kv-cache fp8 is not supported";
     if (o.prompt_int8) return "Nanbeige4.3-3B on the Intel GPU runs prompts on BF16 activations: --prompt-precision int8 is not supported";

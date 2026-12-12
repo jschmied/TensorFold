@@ -228,6 +228,7 @@ test "nanbeige refusal: the XPU open refuses BF16, FP8, a context past 2048 and 
         .{ .config = nb.fixtures.bf16, .o = .{ .dir = "", .model_type = "nanbeige" }, .says = spec.explain(error.NanbeigeXpuFormat).? },
         .{ .config = fp8, .o = .{ .dir = "", .model_type = "nanbeige", .context = 2048 }, .says = spec.explain(error.NanbeigeQuantization).? },
         .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .context = 4096 }, .says = spec.explain(error.NanbeigeContext).? },
+        .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .context = 64 }, .says = spec.explain(error.NanbeigeContext).? },
         .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .drafter = "d" }, .says = "--drafter is not supported" },
         .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .kv8 = true }, .says = "--kv-cache fp8 is not supported" },
         .{ .config = int4, .o = .{ .dir = "", .model_type = "nanbeige", .prompt_int8 = true }, .says = "--prompt-precision int8 is not supported" },
