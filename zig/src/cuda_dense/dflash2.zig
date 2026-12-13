@@ -6,6 +6,8 @@ const df = @import("dflash");
 const backend = @import("backend.zig");
 const Chain = @import("pass.zig").Chain;
 const draft_ops = @import("dflash2_ops.zig");
+const pricing = @import("dflash2_prices.zig");
+const Prices = pricing.Prices;
 
 const op = df.operators;
 const dw = df.weights;
@@ -29,6 +31,7 @@ pub fn Drafter(comptime R: type) type {
         ops: *draft_ops.Ops,
         inner: Inner,
         prices: Prices = .{},
+        price_identity: ?pricing.Identity = null,
 
         /// The draft at `dir`, bound to the open target `b` and refused by name before any stream runs.
         pub fn init(gpa: std.mem.Allocator, io: std.Io, b: *Dense, dir: []const u8) !*Self {
@@ -75,6 +78,15 @@ pub fn Drafter(comptime R: type) type {
             const m = x.b.m;
             if (streams > m.slots or streams > m.pages or !pool.idle() or pool.census().kept != 0)
                 return error.DFlash2TimingSlots;
+            const key = if (x.price_identity) |id| id.key(x.gpa, x.io, x.b, streams, &x.inner, R.head(x.b.e.w).mode) catch null else null;
+            const source = try x.prices.resolve(&x.inner, x.io, key, null, streams, x);
+            const costs = x.inner.shared_costs;
+            const last = costs[costs.len - 1];
+            std.log.info("dense CUDA DFlash2 over {d} slots: 1 row {d:.2} ms, {d} rows {d:.2} ms, serial hold {d:.2} ms, price_cache={s}", .{ streams, costs[0].ms, last.width, last.ms, x.inner.hold_costs[0].ms, @tagName(source) });
+        }
+
+        pub fn calibrate(x: *Self, streams: u32) !pricing.Sample {
+            const m = x.b.m;
             var ids: [backend.round_rows]u32 = undefined;
             for (&ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % m.g.vocab);
             const block_ms = try x.holdMs(&ids);
@@ -83,10 +95,7 @@ pub fn Drafter(comptime R: type) type {
             for (0..streams) |slot| try m.mapPages(x.b.e.s, slot, &.{@intCast(slot)}, 0);
             try x.b.e.s.synchronize();
             const timer: Timer = .{ .x = x, .streams = streams, .ids = &ids };
-            try x.prices.measure(&x.inner, timer, streams, block_ms);
-            const costs = x.inner.shared_costs;
-            const last = costs[costs.len - 1];
-            std.log.info("dense CUDA DFlash2 over {d} slots: 1 row {d:.2} ms, {d} rows {d:.2} ms, serial hold {d:.2} ms", .{ streams, costs[0].ms, last.width, last.ms, block_ms });
+            return pricing.Sample.measure(timer, streams, x.inner.depth, block_ms);
         }
 
         const Timer = struct {
@@ -165,7 +174,7 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
 }
 
-const widths = [_]u32{ 1, 4, 8, 16, 32, 64, backend.round_rows };
+const widths = pricing.widths;
 
 fn spread(chains: []Chain, streams: usize, ids: []const u32) []const Chain {
     const n = @min(streams, ids.len);
@@ -177,37 +186,6 @@ fn spread(chains: []Chain, streams: usize, ids: []const u32) []const Chain {
     }
     return chains[0..n];
 }
-
-/// The drafter owns both tables for the lifetime of the lane rule.
-const Prices = struct {
-    shared: [widths.len]lanes.config.Cost = undefined,
-    hold: [1]lanes.hold_price.HoldCost = undefined,
-
-    fn measure(p: *Prices, inner: *df.drafter.Drafter(lanes), timer: anytype, streams: usize, block_ms: f64) !void {
-        if (!(block_ms > 0) or !std.math.isFinite(block_ms)) return error.InvalidHoldCost;
-        const limit: u32 = @intCast(@min(streams * (inner.depth + 1), backend.round_rows));
-        var n: usize = 0;
-        for (widths) |width| {
-            const rows = @min(width, limit);
-            // The first pass is eager, the second may capture a graph. Price only subsequent launches.
-            _ = try timer.time(rows);
-            _ = try timer.time(rows);
-            var best = std.math.inf(f64);
-            for (0..2) |_| {
-                const ms = try timer.time(rows);
-                if (ms > 0 and std.math.isFinite(ms)) best = @min(best, ms);
-            }
-            if (!std.math.isFinite(best)) return error.InvalidWindowCost;
-            p.shared[n] = .{ .width = rows, .ms = best };
-            n += 1;
-            if (rows == limit) break;
-        }
-        p.hold = .{.{ .streams = 1, .depth = inner.depth, .ms = block_ms }};
-        inner.step_ms = block_ms / @as(f64, @floatFromInt(inner.depth));
-        inner.shared_costs = p.shared[0..n];
-        inner.hold_costs = &p.hold;
-    }
-};
 
 /// The draft's config at `dir`, bound to a target of `hidden`, `vocab` and `layers` steps served at `context`.
 pub fn readConfig(a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, vocab: usize, layers: usize, context: usize) !dcfg.Config {
@@ -375,7 +353,7 @@ fn grantCounts(n: usize, opts: GrantCase) ![2]usize {
         }
     };
     var prices: Prices = .{};
-    try prices.measure(&inner, Windows{ .row_ms = opts.row_ms }, n, block_ms);
+    prices.publish(&inner, try pricing.Sample.measure(Windows{ .row_ms = opts.row_ms }, n, inner.depth, block_ms));
     const model = wrapped.facts(target);
     var cfg = try lanes.Config.init(a, model, model.exact_width, model.drafts);
     defer cfg.deinit(a);
@@ -436,14 +414,18 @@ test "the timing sweep prices whole rows across available slots and never crosse
 test "a missing hold or verify price fails before the drafter publishes either table" {
     const t = std.testing;
     const Broken = struct {
+        hold: f64,
+        pub fn calibrate(b: @This(), streams: u32) !pricing.Sample {
+            return pricing.Sample.measure(b, streams, 7, b.hold);
+        }
         pub fn time(_: @This(), rows: u32) !f64 {
-            return if (rows == 8) 0 else 10;
+            return if (rows == 32) 0 else 10;
         }
     };
     var inner: df.drafter.Drafter(lanes) = .{ .gpa = t.allocator, .ops = undefined, .graph = undefined, .source = undefined, .depth = 7, .step_ms = step_ms, .entries = &.{} };
-    var prices: Prices = .{};
-    try t.expectError(error.InvalidHoldCost, prices.measure(&inner, Broken{}, 4, std.math.nan(f64)));
-    try t.expectError(error.InvalidWindowCost, prices.measure(&inner, Broken{}, 4, 1));
+    var prices = Prices{};
+    try t.expectError(error.InvalidHoldCost, prices.resolve(&inner, t.io, null, null, 4, Broken{ .hold = std.math.nan(f64) }));
+    try t.expectError(error.InvalidWindowCost, prices.resolve(&inner, t.io, null, null, 4, Broken{ .hold = 1 }));
     const facts = inner.drafter().facts();
     try t.expect(facts.shared_costs.len == 0 and facts.hold_costs.len == 0);
     try t.expectEqual(step_ms, facts.step_ms);
@@ -453,26 +435,26 @@ test "shared timing skips eager and capture, samples the last admitted width and
     const t = std.testing;
     const Timer = struct {
         calls: usize = 0,
-        fn time(self: *@This(), rows: u32) !f64 {
+        pub fn time(self: *@This(), rows: u32) !f64 {
             self.calls += 1;
             const cost: f64 = @floatFromInt(rows);
-            return switch (self.calls % 4) {
-                1, 2 => 0.1,
-                3 => cost + 1,
-                else => cost,
-            };
+            return if (self.calls % 3 == 0) cost else 0.1;
         }
     };
-    for ([_]usize{ 3, 4, 8, 16 }) |n| {
+    for ([_]usize{ 2, 3, 4, 5, 8, 9, 16, 128 }) |n| {
         var inner: df.drafter.Drafter(lanes) = .{ .gpa = t.allocator, .ops = undefined, .graph = undefined, .source = undefined, .depth = 7, .step_ms = step_ms, .entries = &.{} };
         var prices: Prices = .{};
         var timer: Timer = .{};
-        try prices.measure(&inner, &timer, n, 3);
+        prices.publish(&inner, try pricing.Sample.measure(&timer, n, inner.depth, 3));
         const table = inner.shared_costs;
-        try t.expectEqual(n * 8, table[table.len - 1].width);
-        try t.expectEqual(table.len * 4, timer.calls);
-        if (n == 4) try t.expectEqual(20, timer.calls);
-        if (n == 8) try t.expectEqual(24, timer.calls);
-        for (table) |cost| try t.expectEqual(@as(f64, @floatFromInt(cost.width)), cost.ms);
+        const last = @min(n * 8, backend.round_rows);
+        const expected = [_]usize{ 1, @min(32, last), @min(64, last), last };
+        const count: usize = if (last <= 32) 2 else if (last <= 64) 3 else 4;
+        try t.expectEqual(count * 3, timer.calls);
+        try t.expectEqual(count, table.len);
+        for (table, expected[0..count]) |cost, width| {
+            try t.expectEqual(width, cost.width);
+            try t.expectEqual(@as(f64, @floatFromInt(width)), cost.ms);
+        }
     }
 }

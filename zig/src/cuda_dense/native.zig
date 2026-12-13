@@ -7,6 +7,7 @@ const recipe = @import("recipe.zig");
 const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 const backend = @import("backend.zig");
+const prices = @import("dflash2_prices.zig");
 
 /// The refusals the engine words itself, for every recipe; a recipe's own come from its `explain`.
 pub const engine_errors = [_]anyerror{ error.PastContext, error.NoFreeSlot, error.NoDraftHead, error.DenseTextOnly, error.StructuresUnsupported, error.NonFiniteLogits, error.CapturedKernels, error.ParallelPastRound, error.NoStreamFits, error.UnsupportedDenseHeadDim, error.UnsupportedDenseGroup, error.DenseImageSpan, error.DenseServedWithoutVision, error.DenseTowerWidth };
@@ -55,11 +56,17 @@ fn WithDrafter(comptime R: type, comptime Dr: type) type {
         };
 
         pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
-            return C.loaded(Loaded, try C.open(gpa, io, ctx, dir, kernels, o));
+            const own = try C.open(gpa, io, ctx, dir, kernels, o);
+            own.price_target = if (@hasField(Dr, "price_identity") and o.drafts) prices.Target.init(gpa, io, ctx, dir) catch null else null;
+            return C.loaded(Loaded, own);
         }
 
         pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, _: u8) !OpenedDrafter {
-            const dr = try Dr.init(gpa, io, &C.owned(p).b, dir);
+            const own = C.owned(p);
+            const dr = try Dr.init(gpa, io, &own.b, dir);
+            if (@hasField(Dr, "price_identity")) if (own.price_target) |target| {
+                if (prices.draftCheckpoint(gpa, io, dir) catch null) |draft| dr.price_identity = .{ .target = target, .draft = draft };
+            };
             return .{
                 .drafter = dr.drafter(),
                 .ctx = dr,
@@ -213,7 +220,7 @@ pub fn Core(comptime R: type) type {
         /// The server's reading of the room left after the weights; null if unreadable.
         const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
 
-        pub const Owned = struct { gpa: std.mem.Allocator, s: cuda.Stream, w: R.Weights, v: Dense.Vision, k: kern.Kernels, own: R.Kernels, m: mdl.Model, b: Dense };
+        pub const Owned = struct { gpa: std.mem.Allocator, s: cuda.Stream, w: R.Weights, v: Dense.Vision, k: kern.Kernels, own: R.Kernels, m: mdl.Model, b: Dense, price_target: if (recipe.drafterOf(R) != null) ?prices.Target else void };
 
         /// The checkpoint, the tower when `o` asks for it, the kernels, the scratch; one lane's image rows in the room.
         fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: anytype) !*Owned {
