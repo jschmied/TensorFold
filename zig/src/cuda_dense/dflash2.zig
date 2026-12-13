@@ -318,12 +318,44 @@ test "Nanbeige shared DFlash2 needs priced forward rows and pays serial holds at
     }
 }
 
+test "a shared copy keeps its rows and leaves the other Nanbeige holds at full depth when they pay" {
+    for ([_]usize{ 4, 8 }) |n| {
+        for ([_]usize{ 2, 7, 15 }) |width| {
+            const full = (n - 1) * 7;
+            const mixed = try grantCounts(n, .{ .copy = width, .hold_ms = 5 });
+            try std.testing.expectEqual([2]usize{ full, full + width }, mixed);
+        }
+        try std.testing.expectEqual(0, (try grantCounts(n, .{ .copy = 15, .hold_ms = 1000 }))[0]);
+        const long = GrantCase{ .copy = 15, .length = 6144 };
+        try std.testing.expectEqual(try grantCounts(n, .{ .copy = 15, .length = 6144, .blocks = null }), try grantCounts(n, long));
+    }
+    // The fixture allows 54.68 ms for holds. Seven cost 52.5 ms, eight cost 60 ms.
+    const edge = GrantCase{ .copy = 15, .hold_ms = 7.5 };
+    try std.testing.expectEqual([2]usize{ 49, 64 }, try grantCounts(8, edge));
+    try std.testing.expectEqual([2]usize{ 42, 72 }, try grantCounts(8, .{ .copy = 15, .copies = 2, .hold_ms = 5 }));
+    try std.testing.expect((try grantCounts(8, .{ .copy = 15, .batch_rows = 64 }))[0] < 49);
+}
+
 const GrantCase = struct {
+    copy: usize = 0,
+    copies: usize = 1,
+    batch_rows: u32 = backend.round_rows,
     length: usize = 2,
     hold_ms: f64 = 3,
     row_ms: f64 = 0.2,
     blocks: ?lanes.config.SharedBlocks = shared_blocks,
     limit: u32 = 0,
+
+    // The first shared verify runs normally. A copy then competes with the next neural proposals.
+    const ids: [15]u32 = @splat(1);
+    fn propose(ptr: *anyopaque, context: []const u32, most: i64) anyerror![]const u32 {
+        const c: *GrantCase = @ptrCast(@alignCast(ptr));
+        if (context.len <= c.length + 1 or most < c.copy) return &.{};
+        return ids[0..c.copy];
+    }
+    fn match(_: *anyopaque) i64 {
+        return 100;
+    }
 };
 
 fn grantCounts(n: usize, opts: GrantCase) ![2]usize {
@@ -335,7 +367,7 @@ fn grantCounts(n: usize, opts: GrantCase) ![2]usize {
     var fake: lanes.fake.Fake = .{ .gpa = a };
     defer fake.deinit();
     const wrapped: lanes.drafted.Drafted = .{ .gpa = a, .target = fake.backend(), .drafter = inner.drafter() };
-    const target: lanes.Model = .{ .exact_width = backend.max_window, .hidden_rows = true, .batch_rows = backend.round_rows, .shared_blocks = opts.blocks, .shared_mtp_cap = opts.limit };
+    const target: lanes.Model = .{ .exact_width = backend.max_window, .hidden_rows = true, .batch_rows = opts.batch_rows, .shared_blocks = opts.blocks, .shared_mtp_cap = opts.limit };
     const Windows = struct {
         row_ms: f64,
         pub fn time(w: @This(), rows: u32) !f64 {
@@ -361,22 +393,24 @@ fn grantCounts(n: usize, opts: GrantCase) ![2]usize {
     defer e.deinit();
     var streams: [8]lanes.Stream = undefined;
     const prompt: [6144]u32 = @splat(1);
+    var copier = opts;
     var opened: usize = 0;
     defer for (streams[0..opened]) |*s| s.deinit(a);
     for (streams[0..n], 0..) |*s, j| {
         s.* = try lanes.Stream.init(a, .{ .id = "abcdefgh"[j..][0..1], .prompt = prompt[0..opts.length], .max_new = 64 });
+        if (j < opts.copies and opts.copy > 0) s.proposer = .{ .ptr = &copier, .vtable = &.{ .propose = GrantCase.propose, .last_match = GrantCase.match } };
         opened += 1;
         try e.addStream(s);
     }
     try e.step();
     try t.expectEqual(1, e.shared_rounds);
     var grants: usize = 0;
-    for (streams[0..n]) |s| grants += s.next.?.count;
+    for (streams[0..n]) |s| grants += if (s.next) |held| held.count else 0;
+    if (opts.copy > 0) for (streams[0..opts.copies]) |s| try t.expect(s.next == null or s.next.?.count == 0);
     if (grants == 0) return .{ 0, 0 };
+    const before = e.drafted;
     try e.step();
-    var verified: usize = 0;
-    for (streams[0..n]) |s| verified += s.granted orelse 0;
-    return .{ grants, verified };
+    return .{ grants, @intCast(e.drafted - before) };
 }
 
 test "the timing sweep prices whole rows across available slots and never crosses a block" {

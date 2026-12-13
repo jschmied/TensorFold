@@ -7,7 +7,7 @@ const Constants = @import("depth.zig").Constants;
 
 pub const Cost = alloc.Cost;
 
-/// A fixed head can reuse one uniform verify shape within these row and context bounds.
+/// Limit the all-head shape. Copies can replace blocks at their own widths within batch_rows.
 pub const SharedBlocks = struct { rows: u32, context: u32 };
 
 pub const DraftKv = struct {

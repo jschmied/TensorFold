@@ -6,33 +6,44 @@ const Engine = @import("engine.zig").Engine;
 const depth = @import("depth.zig");
 const ctx = @import("ctx_bucket.zig");
 
-/// Compare one repeatable full-block shape with plain decoding. A held block has already paid for its head.
-fn fullBlocks(e: *Engine, plans: []const win.Plan, probs: []const []const f64, sampled: bool, comptime reserve: bool) bool {
+/// Price the extra head rows alongside unchanged copies. Only reservations (neural mask supplied) pay for holds.
+fn fullBlocks(e: *Engine, plans: []const win.Plan, probs: []const []const f64, sampled: bool, neural: ?[]const bool) bool {
     const policy = e.cfg.shared_blocks orelse return false;
     const n = plans.len;
     const d = e.cfg.most_drafts;
     if (n < 2 or d == 0 or !e.cfg.shared_heads or (e.cfg.plain_streams != 0 and n >= e.cfg.plain_streams)) return false;
-    const rows = n * (d + 1);
-    if (rows > @min(policy.rows, e.cfg.batch_rows)) return false;
+    if (n * (d + 1) > policy.rows) return false;
+    var base = n;
+    var heads: usize = 0;
     var gain: f64 = 0;
-    for (plans, probs) |p, chances| {
-        if (chances.len != d or ctx.planPos(p) >= policy.context) return false;
-        if (!reserve and (p.kind != .head or p.parents != null or p.context_copy)) return false;
+    for (plans, probs, 0..) |p, chances, i| {
+        if (chances.len == 0 or ctx.planPos(p) >= policy.context) return false;
+        if (neural == null and (p.parents != null or p.context_copy or (p.kind != .head and p.kind != .copy))) return false;
+        const head = if (neural) |mask| mask[i] else p.kind == .head;
+        if (!head) {
+            if (e.cfg.copy_cap) |cap| if (chances.len > cap) return false;
+            base += chances.len;
+            continue;
+        }
+        if (chances.len != d) return false;
+        heads += 1;
         for (chances) |chance| gain += chance;
     }
-    const plain = e.cfg.shared_costs.get(@intCast(n)) orelse return false;
+    const rows = base + heads * d;
+    if (heads == 0 or rows > e.cfg.batch_rows) return false;
+    const plain = e.cfg.shared_costs.get(@intCast(base)) orelse return false;
     const full = e.cfg.shared_costs.get(@intCast(rows)) orelse return false;
     const bucket = ctx.ofPlans(plans);
-    const fixed = if (reserve) e.rule.fixedMsAt(n, bucket, sampled) else e.rule.overheadMsAt(n, bucket, sampled);
-    const hold = if (reserve) @import("hold_price.zig").holdMs(e.rule.k.hold_costs, n, d) else 0;
+    const fixed = if (neural != null) e.rule.fixedMsAt(n, bucket, sampled) else e.rule.overheadMsAt(n, bucket, sampled);
+    const hold = if (neural != null) @import("hold_price.zig").holdMs(e.rule.k.hold_costs, heads, d) else 0;
     const streams: f64 = @floatFromInt(n);
     return (streams + gain) * (plain + fixed) > streams * (full + fixed + hold);
 }
 
 pub fn fullCounts(e: *Engine, plans: []const win.Plan, probs: []const []const f64, sampled: bool) !?[]u32 {
-    if (!fullBlocks(e, plans, probs, sampled, false)) return null;
+    if (!fullBlocks(e, plans, probs, sampled, null)) return null;
     const counts = try e.arena.allocator().alloc(u32, plans.len);
-    @memset(counts, e.cfg.most_drafts);
+    for (counts, probs) |*count, chances| count.* = @intCast(chances.len);
     return counts;
 }
 
@@ -95,8 +106,8 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
         return;
     }
     if (blocks) {
-        if (std.mem.allEqual(bool, neural, true) and fullBlocks(e, plans, probs, sampled, true)) {
-            @memset(out, e.cfg.most_drafts);
+        if (fullBlocks(e, plans, probs, sampled, neural)) {
+            for (heads, out) |i, *budget| budget.* = if (neural[i]) e.cfg.most_drafts else 0;
             return;
         }
         if (limits) |l| for (probs, neural, l.depths) |*p, head, cap| {
