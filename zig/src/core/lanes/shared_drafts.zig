@@ -6,6 +6,36 @@ const Engine = @import("engine.zig").Engine;
 const depth = @import("depth.zig");
 const ctx = @import("ctx_bucket.zig");
 
+/// Compare one repeatable full-block shape with plain decoding. A held block has already paid for its head.
+fn fullBlocks(e: *Engine, plans: []const win.Plan, probs: []const []const f64, sampled: bool, comptime reserve: bool) bool {
+    const policy = e.cfg.shared_blocks orelse return false;
+    const n = plans.len;
+    const d = e.cfg.most_drafts;
+    if (n < 2 or d == 0 or !e.cfg.shared_heads or (e.cfg.plain_streams != 0 and n >= e.cfg.plain_streams)) return false;
+    const rows = n * (d + 1);
+    if (rows > @min(policy.rows, e.cfg.batch_rows)) return false;
+    var gain: f64 = 0;
+    for (plans, probs) |p, chances| {
+        if (chances.len != d or ctx.planPos(p) >= policy.context) return false;
+        if (!reserve and (p.kind != .head or p.parents != null or p.context_copy)) return false;
+        for (chances) |chance| gain += chance;
+    }
+    const plain = e.cfg.shared_costs.get(@intCast(n)) orelse return false;
+    const full = e.cfg.shared_costs.get(@intCast(rows)) orelse return false;
+    const bucket = ctx.ofPlans(plans);
+    const fixed = if (reserve) e.rule.fixedMsAt(n, bucket, sampled) else e.rule.overheadMsAt(n, bucket, sampled);
+    const hold = if (reserve) @import("hold_price.zig").holdMs(e.rule.k.hold_costs, n, d) else 0;
+    const streams: f64 = @floatFromInt(n);
+    return (streams + gain) * (plain + fixed) > streams * (full + fixed + hold);
+}
+
+pub fn fullCounts(e: *Engine, plans: []const win.Plan, probs: []const []const f64, sampled: bool) !?[]u32 {
+    if (!fullBlocks(e, plans, probs, sampled, false)) return null;
+    const counts = try e.arena.allocator().alloc(u32, plans.len);
+    @memset(counts, e.cfg.most_drafts);
+    return counts;
+}
+
 pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
     const a = e.arena.allocator();
     const fixed = try a.alloc(u32, plans.len);
@@ -13,6 +43,9 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     const neural = try a.alloc(bool, plans.len);
     const sampled = win.anySampled(plans);
     const limits = try costLimits(e, plans, heads, sampled, out);
+    // Check an affordable whole batch before imposing the incremental head-step cap on individual rows.
+    const blocks = e.cfg.shared_blocks != null and heads.len == plans.len;
+    const caps = if (blocks) null else limits;
     var live: usize = 0;
     var ctx_sum: u128 = 0;
     for (plans, fixed, probs, neural, 0..) |p, *fx, *pr, *head, i| {
@@ -37,7 +70,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
         const cap = if (e.backend.vtable.draft_capacity) |f| f(e.backend.ptr, s) else e.cfg.most_drafts;
         const shared = if (e.cfg.shared_drafts > 0) e.cfg.shared_drafts else e.cfg.most_drafts; // Model.shared_drafts
         const chain = if (e.cfg.shared_mtp_cap > 0) e.cfg.shared_mtp_cap else e.cfg.most_drafts; // Model.shared_mtp_cap
-        const most = @min(cap, shared, chain, e.cfg.most_drafts, if (limits) |l| l.depths[i] else e.cfg.most_drafts, @as(u32, @intCast(@max(0, s.draftRoom() - 1))));
+        const most = @min(cap, shared, chain, e.cfg.most_drafts, if (caps) |l| l.depths[i] else e.cfg.most_drafts, @as(u32, @intCast(@max(0, s.draftRoom() - 1))));
         if (most == 0) continue;
         head.* = true;
         const cached = s.draft_chances.items;
@@ -60,6 +93,15 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     if (live == 0) {
         @memset(out, 0);
         return;
+    }
+    if (blocks) {
+        if (std.mem.allEqual(bool, neural, true) and fullBlocks(e, plans, probs, sampled, true)) {
+            @memset(out, e.cfg.most_drafts);
+            return;
+        }
+        if (limits) |l| for (probs, neural, l.depths) |*p, head, cap| {
+            if (head) p.* = p.*[0..@min(cap, p.len)];
+        };
     }
     const bucket = ctx.of(@intCast(ctx_sum / live));
     const paired = e.rule.sharedPriceAt(live, bucket, sampled);

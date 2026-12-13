@@ -268,13 +268,13 @@ pub fn anySampled(plans: []const Plan) bool {
 
 /// The drafts of a round of several streams (or of an explicit floor): the rule's verify price when it has one.
 fn sharedCounts(e: *Engine, a: std.mem.Allocator, plans: []Plan, fixed: []const u32, probs: []const []const f64, explicit: bool) ![]u32 {
-    const untimed: @import("table.zig").Table = .{};
-    const costs = if (explicit) &untimed else &e.cfg.shared_costs;
+    const costs = if (explicit) &@as(@import("table.zig").Table, .{}) else &e.cfg.shared_costs;
     const bucket = ctx.ofPlans(plans);
     const sampled = anySampled(plans);
     const overhead = if (explicit) 0 else e.rule.overheadMsAt(plans.len, bucket, sampled);
     const paired = if (explicit) null else e.rule.verifyPriceAt(plans.len, bucket, sampled);
     const token_rate = if (e.cfg.priced_windows and plans.len == 1 and plans[0].kind == .head and plans[0].parents == null) @import("window_price.zig").tokenRate(e, plans[0].stream, costs) else null;
+    if (!explicit and e.cfg.shared_blocks != null) if (try @import("shared_drafts.zig").fullCounts(e, plans, probs, sampled)) |full| return full;
     const counts = if (paired) |p|
         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRowsAt(plans.len, bucket, sampled, @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .token_rate = token_rate, .least_rows = e.rule.row_cost.leastRowsAt(plans.len, bucket, sampled) })
     else

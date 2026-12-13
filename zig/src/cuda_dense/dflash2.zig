@@ -13,6 +13,7 @@ const dcfg = df.config;
 
 /// The drafter's own cost a draft, for the lane rule's pricing before the first measured rounds.
 const step_ms: f64 = 1.0;
+pub const shared_blocks: lanes.config.SharedBlocks = .{ .rows = 64, .context = 4096 };
 
 /// Recipe `R`'s drafter: `R.layer` copies each tapped step's post-block residual (Pass.tapLayer).
 pub fn Drafter(comptime R: type) type {
@@ -93,8 +94,7 @@ pub fn Drafter(comptime R: type) type {
             streams: usize,
             ids: []const u32,
 
-            pub fn time(t: Timer, i: usize) !f64 {
-                const rows = widths[i];
+            pub fn time(t: Timer, rows: u32) !f64 {
                 var chains: [backend.round_rows]Chain = undefined;
                 const batch = spread(&chains, t.streams, t.ids[0..rows]);
                 const start = std.Io.Clock.awake.now(t.x.io);
@@ -165,7 +165,7 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
 }
 
-const widths = [_]u32{ 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128 };
+const widths = [_]u32{ 1, 4, 8, 16, 32, 64, backend.round_rows };
 
 fn spread(chains: []Chain, streams: usize, ids: []const u32) []const Chain {
     const n = @min(streams, ids.len);
@@ -185,13 +185,23 @@ const Prices = struct {
 
     fn measure(p: *Prices, inner: *df.drafter.Drafter(lanes), timer: anytype, streams: usize, block_ms: f64) !void {
         if (!(block_ms > 0) or !std.math.isFinite(block_ms)) return error.InvalidHoldCost;
-        const limit = @min(streams * (inner.depth + 1), backend.round_rows);
+        const limit: u32 = @intCast(@min(streams * (inner.depth + 1), backend.round_rows));
         var n: usize = 0;
-        while (n < widths.len and widths[n] <= limit) n += 1;
-        var ms: [widths.len]f64 = undefined;
-        try lanes.cost_rule.measureWindows(timer, ms[0..n], false);
-        try lanes.cost_rule.smoothWidths(timer, ms[0..n], widths[0..n]);
-        for (p.shared[0..n], widths[0..n], ms[0..n]) |*c, w, m| c.* = .{ .width = w, .ms = m };
+        for (widths) |width| {
+            const rows = @min(width, limit);
+            // The first pass is eager, the second may capture a graph. Price only subsequent launches.
+            _ = try timer.time(rows);
+            _ = try timer.time(rows);
+            var best = std.math.inf(f64);
+            for (0..2) |_| {
+                const ms = try timer.time(rows);
+                if (ms > 0 and std.math.isFinite(ms)) best = @min(best, ms);
+            }
+            if (!std.math.isFinite(best)) return error.InvalidWindowCost;
+            p.shared[n] = .{ .width = rows, .ms = best };
+            n += 1;
+            if (rows == limit) break;
+        }
         p.hold = .{.{ .streams = 1, .depth = inner.depth, .ms = block_ms }};
         inner.step_ms = block_ms / @as(f64, @floatFromInt(inner.depth));
         inner.shared_costs = p.shared[0..n];
@@ -294,51 +304,79 @@ test "lanes admission counts a slot's draft caches: keys and values, 5 layers, 8
 }
 
 test "Nanbeige shared DFlash2 needs priced forward rows and pays serial holds at c4 and c8" {
+    for ([_]usize{ 4, 8 }) |n| {
+        const short = try grantCounts(n, .{});
+        try std.testing.expectEqual(n * 7, short[0]);
+        try std.testing.expectEqual(n * 7, short[1]);
+        const long = try grantCounts(n, .{ .length = 6144 });
+        try std.testing.expect(long[0] > 0 and long[0] < n * 7);
+        try std.testing.expectEqual(long, try grantCounts(n, .{ .length = 6144, .blocks = null }));
+        try std.testing.expect((try grantCounts(n, .{ .blocks = null }))[0] < n * 7);
+        try std.testing.expect((try grantCounts(n, .{ .row_ms = 20 }))[0] < n * 7);
+        try std.testing.expect((try grantCounts(n, .{ .limit = 2 }))[0] <= n * 2);
+        try std.testing.expectEqual(0, (try grantCounts(n, .{ .hold_ms = 1000 }))[0]);
+    }
+}
+
+const GrantCase = struct {
+    length: usize = 2,
+    hold_ms: f64 = 3,
+    row_ms: f64 = 0.2,
+    blocks: ?lanes.config.SharedBlocks = shared_blocks,
+    limit: u32 = 0,
+};
+
+fn grantCounts(n: usize, opts: GrantCase) ![2]usize {
+    const block_ms = opts.hold_ms;
     const t = std.testing;
     const a = t.allocator;
     const c = try dcfg.parse(a, dcfg.nanbeige_fixture);
-    for ([_]usize{ 4, 8 }) |n| for ([_]f64{ 0.7, 1000 }) |block_ms| {
-        var inner = priced(.{ .gpa = a, .ops = undefined, .graph = undefined, .source = undefined, .depth = c.depth(), .step_ms = step_ms, .entries = &.{} }, c);
-        var fake: lanes.fake.Fake = .{ .gpa = a };
-        defer fake.deinit();
-        const wrapped: lanes.drafted.Drafted = .{ .gpa = a, .target = fake.backend(), .drafter = inner.drafter() };
-        const target: lanes.Model = .{ .exact_width = backend.max_window, .hidden_rows = true, .batch_rows = backend.round_rows };
-        const Windows = struct {
-            pub fn time(_: @This(), i: usize) !f64 {
-                return 20 + @as(f64, @floatFromInt(widths[i])) * 0.02;
-            }
-        };
-        var prices: Prices = .{};
-        try prices.measure(&inner, Windows{}, n, block_ms);
-        const model = wrapped.facts(target);
-        var cfg = try lanes.Config.init(a, model, model.exact_width, model.drafts);
-        defer cfg.deinit(a);
-        try t.expect(cfg.shared_heads);
-        try t.expect(!cfg.shared_costs.empty());
-        const widest = model.shared_costs[model.shared_costs.len - 1];
-        try t.expectEqual(n * 8, widest.width);
-        try t.expectEqual(widest.ms, cfg.shared_costs.get(widest.width).?);
-        try t.expect(cfg.limit_shared_drafts and model.fixed_draft_block and !model.draft_streams);
-        try t.expectEqual(1, model.hold_costs.len);
-        try t.expectEqual(block_ms, model.hold_costs[0].ms);
-        try t.expectEqual(block_ms / 7, model.mtp_step_ms);
-        var clock: lanes.fake.FixedClock = .{};
-        var e = lanes.Engine.init(a, &cfg, fake.backend(), clock.clock());
-        defer e.deinit();
-        var streams: [8]lanes.Stream = undefined;
-        var opened: usize = 0;
-        defer for (streams[0..opened]) |*s| s.deinit(a);
-        for (streams[0..n], 0..) |*s, j| {
-            s.* = try lanes.Stream.init(a, .{ .id = "abcdefgh"[j..][0..1], .prompt = &.{ 1, @intCast(j + 2) }, .max_new = 64 });
-            opened += 1;
-            try e.addStream(s);
+    var inner = priced(.{ .gpa = a, .ops = undefined, .graph = undefined, .source = undefined, .depth = c.depth(), .step_ms = step_ms, .entries = &.{} }, c);
+    var fake: lanes.fake.Fake = .{ .gpa = a };
+    defer fake.deinit();
+    const wrapped: lanes.drafted.Drafted = .{ .gpa = a, .target = fake.backend(), .drafter = inner.drafter() };
+    const target: lanes.Model = .{ .exact_width = backend.max_window, .hidden_rows = true, .batch_rows = backend.round_rows, .shared_blocks = opts.blocks, .shared_mtp_cap = opts.limit };
+    const Windows = struct {
+        row_ms: f64,
+        pub fn time(w: @This(), rows: u32) !f64 {
+            return 20 + @as(f64, @floatFromInt(rows)) * w.row_ms;
         }
-        try e.step();
-        try t.expectEqual(1, e.shared_rounds);
-        var grants: usize = 0;
-        for (streams[0..n]) |s| grants += s.next.?.count;
-        if (block_ms < 1) try t.expect(grants >= n) else try t.expectEqual(0, grants);
     };
+    var prices: Prices = .{};
+    try prices.measure(&inner, Windows{ .row_ms = opts.row_ms }, n, block_ms);
+    const model = wrapped.facts(target);
+    var cfg = try lanes.Config.init(a, model, model.exact_width, model.drafts);
+    defer cfg.deinit(a);
+    try t.expect(cfg.shared_heads);
+    try t.expect(!cfg.shared_costs.empty());
+    const widest = model.shared_costs[model.shared_costs.len - 1];
+    try t.expectEqual(n * 8, widest.width);
+    try t.expectEqual(widest.ms, cfg.shared_costs.get(widest.width).?);
+    try t.expect(cfg.limit_shared_drafts and model.fixed_draft_block and !model.draft_streams);
+    try t.expectEqual(1, model.hold_costs.len);
+    try t.expectEqual(block_ms, model.hold_costs[0].ms);
+    try t.expectEqual(block_ms / 7, model.mtp_step_ms);
+    var clock: lanes.fake.FixedClock = .{};
+    var e = lanes.Engine.init(a, &cfg, fake.backend(), clock.clock());
+    defer e.deinit();
+    var streams: [8]lanes.Stream = undefined;
+    const prompt: [6144]u32 = @splat(1);
+    var opened: usize = 0;
+    defer for (streams[0..opened]) |*s| s.deinit(a);
+    for (streams[0..n], 0..) |*s, j| {
+        s.* = try lanes.Stream.init(a, .{ .id = "abcdefgh"[j..][0..1], .prompt = prompt[0..opts.length], .max_new = 64 });
+        opened += 1;
+        try e.addStream(s);
+    }
+    try e.step();
+    try t.expectEqual(1, e.shared_rounds);
+    var grants: usize = 0;
+    for (streams[0..n]) |s| grants += s.next.?.count;
+    if (grants == 0) return .{ 0, 0 };
+    try e.step();
+    var verified: usize = 0;
+    for (streams[0..n]) |s| verified += s.granted orelse 0;
+    return .{ grants, verified };
 }
 
 test "the timing sweep prices whole rows across available slots and never crosses a block" {
@@ -364,8 +402,8 @@ test "the timing sweep prices whole rows across available slots and never crosse
 test "a missing hold or verify price fails before the drafter publishes either table" {
     const t = std.testing;
     const Broken = struct {
-        pub fn time(_: @This(), i: usize) !f64 {
-            return if (widths[i] == 8) 0 else 10;
+        pub fn time(_: @This(), rows: u32) !f64 {
+            return if (rows == 8) 0 else 10;
         }
     };
     var inner: df.drafter.Drafter(lanes) = .{ .gpa = t.allocator, .ops = undefined, .graph = undefined, .source = undefined, .depth = 7, .step_ms = step_ms, .entries = &.{} };
@@ -375,4 +413,32 @@ test "a missing hold or verify price fails before the drafter publishes either t
     const facts = inner.drafter().facts();
     try t.expect(facts.shared_costs.len == 0 and facts.hold_costs.len == 0);
     try t.expectEqual(step_ms, facts.step_ms);
+}
+
+test "shared timing skips eager and capture, samples the last admitted width and bounds startup work" {
+    const t = std.testing;
+    const Timer = struct {
+        calls: usize = 0,
+        fn time(self: *@This(), rows: u32) !f64 {
+            self.calls += 1;
+            const cost: f64 = @floatFromInt(rows);
+            return switch (self.calls % 4) {
+                1, 2 => 0.1,
+                3 => cost + 1,
+                else => cost,
+            };
+        }
+    };
+    for ([_]usize{ 3, 4, 8, 16 }) |n| {
+        var inner: df.drafter.Drafter(lanes) = .{ .gpa = t.allocator, .ops = undefined, .graph = undefined, .source = undefined, .depth = 7, .step_ms = step_ms, .entries = &.{} };
+        var prices: Prices = .{};
+        var timer: Timer = .{};
+        try prices.measure(&inner, &timer, n, 3);
+        const table = inner.shared_costs;
+        try t.expectEqual(n * 8, table[table.len - 1].width);
+        try t.expectEqual(table.len * 4, timer.calls);
+        if (n == 4) try t.expectEqual(20, timer.calls);
+        if (n == 8) try t.expectEqual(24, timer.calls);
+        for (table) |cost| try t.expectEqual(@as(f64, @floatFromInt(cost.width)), cost.ms);
+    }
 }

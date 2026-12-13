@@ -211,7 +211,8 @@ pub fn Dense(comptime R: type) type {
 
         /// The round loop's facts: no draft head; host copies in windows up to 16 rows, streams sharing a forward.
         pub fn facts(_: *const D) lanes.Model {
-            return .{ .exact_width = max_window, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .batch_rows = round_rows, .max_streams = round_rows };
+            const blocks: ?lanes.config.SharedBlocks = if (@hasDecl(R, "shared_blocks")) R.shared_blocks else null;
+            return .{ .exact_width = max_window, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .batch_rows = round_rows, .max_streams = round_rows, .shared_blocks = blocks };
         }
 
         fn self(ptr: *anyopaque) *D {

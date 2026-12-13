@@ -7,6 +7,9 @@ const Constants = @import("depth.zig").Constants;
 
 pub const Cost = alloc.Cost;
 
+/// A fixed head can reuse one uniform verify shape within these row and context bounds.
+pub const SharedBlocks = struct { rows: u32, context: u32 };
+
 pub const DraftKv = struct {
     bytes: u64,
     dtype: enum { bf16, f16, fp8, fp8_bf16 },
@@ -20,6 +23,7 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
 pub const Model = struct {
     draft_kv: ?DraftKv = null,
     priced_windows: bool = false, // post-block chain calibration and surplus pricing; false keeps existing policies
+    shared_blocks: ?SharedBlocks = null,
     fixed_draft_block: bool = false, // a positive draft depth runs one fixed block pass
     learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
@@ -81,6 +85,7 @@ pub const Config = struct {
     priced_windows: bool = false,
     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
+    shared_blocks: ?SharedBlocks = null,
     shared_heads: bool = true, // Model.shared_heads
     root_copies: bool = false,
     edit_cache: bool = false,
@@ -176,6 +181,7 @@ pub const Config = struct {
             .allocate_shared_drafts = m.allocate_shared_drafts,
             .limit_shared_drafts = m.limit_shared_drafts,
             .shared_heads = m.shared_heads,
+            .shared_blocks = if (m.fixed_draft_block and m.limit_shared_drafts and !m.draft_streams and !m.plain_guard and m.hold_costs.len > 0) m.shared_blocks else null,
             .root_copies = m.root_copies and m.copy_drafts,
             .edit_cache = edit_cache,
             .copy_cap = copy_cap,

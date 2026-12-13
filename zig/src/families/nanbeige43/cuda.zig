@@ -55,6 +55,8 @@ pub const reasoning_optional = false;
 pub const Weights = weights.Weights;
 /// --drafter: the publisher's DFlash2 over taps 1, 10, 22, 32 and 40 of the 44 logical steps (dense.dflash2).
 pub const Drafter = dense.dflash2.Drafter(R);
+// Decode graphs key on every slot's width. Longer contexts retain per-row allocation.
+pub const shared_blocks = dense.dflash2.shared_blocks;
 pub const load = weights.load;
 pub const weightBytes = weights.weightBytes;
 
@@ -247,6 +249,7 @@ test "Nanbeige4.3-3B: all published BF16 visits match the old physical/pass inde
 test "Nanbeige only prices shared DFlash2 after the target pool attaches" {
     var b: dense.backend.Dense(R) = undefined;
     b.pool = null;
+    try std.testing.expectEqual(shared_blocks, b.facts().shared_blocks.?);
     var x: Drafter = undefined;
     x.b = &b;
     try x.reserve(1);
