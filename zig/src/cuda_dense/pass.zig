@@ -23,6 +23,8 @@ pub const GraphKind = enum(u64) { decode = 1 };
 /// Reusable decode step-graph cache for cuda_dense backends.
 pub const GraphCache = cuda.step_graph.Cache(GraphKind, "cuda_dense");
 
+pub const graph_max_rows = 64;
+
 /// Decode CUDA graphs on by default; TF_DENSE_DECODE_GRAPH=0 runs every decode step eagerly.
 pub fn graphOn() bool {
     return env.read(bool, "TF_DENSE_DECODE_GRAPH", true) catch true;
@@ -262,7 +264,7 @@ fn runBody(comptime R: type, e: Engine(R), chains: []const Chain, rows: usize, p
 pub fn forward(comptime R: type, e: Engine(R), chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
     const m = e.m;
     const rows = try rowsOf(m, chains, prompt, head0, heads);
-    if (!prompt and e.taps == null and rows <= 64 and graphOn()) {
+    if (!prompt and e.taps == null and rows <= graph_max_rows and graphOn()) {
         if (e.graphs) |gc| {
             try keyDecode(gc, m.gpa, m, chains, rows, head0, heads, m.chunkBlocks());
             try keyFeatureTaps(gc, e.feature_taps);

@@ -92,6 +92,15 @@ pub const Sample = extern struct {
         return true;
     }
 
+    /// A fresh decode key runs eagerly on first sight and captures on the second.
+    pub fn warm(s: Sample, timer: anytype) !void {
+        for (s.rows) |rows| {
+            if (rows == 0 or rows > @import("pass.zig").graph_max_rows) break;
+            try timer.forward(rows);
+            try timer.forward(rows);
+        }
+    }
+
     pub fn measure(timer: anytype, streams: usize, depth: u32, hold: f64) !Sample {
         if (!positive(hold)) return error.InvalidHoldCost;
         var sample = Sample{ .rows = grid(streams, depth), .hold = hold };
@@ -114,10 +123,11 @@ pub const Prices = struct {
     shared: [widths.len]lanes.config.Cost = undefined,
     hold: [1]lanes.hold_price.HoldCost = undefined,
 
-    pub fn resolve(p: *Prices, inner: *Inner, io: std.Io, key: ?Digest, root: ?[]const u8, streams: u32, device: anytype) !Source {
+    pub fn resolve(p: *Prices, inner: *Inner, io: std.Io, key: ?Digest, root: ?[]const u8, streams: u32, graphs: bool, device: anytype) !Source {
         if (key) |k| {
             if (cache.loadAt(Sample, inner.gpa, io, k, root)) |s| {
                 if (s.valid(grid(streams, inner.depth))) {
+                    if (graphs) try device.warm(streams, s);
                     p.publish(inner, s);
                     return .hit;
                 }
@@ -155,6 +165,12 @@ test "cold calibration publishes both prices and a hit restores them before the 
     const key: Digest = @splat(21);
     const Device = struct {
         calls: usize = 0,
+        warmups: usize = 0,
+        fn warm(d: *@This(), streams: u32, sample: Sample) !void {
+            try t.expectEqual(8, streams);
+            try t.expectEqual([4]u32{ 1, 32, 64, 0 }, sample.rows);
+            d.warmups += 1;
+        }
         fn calibrate(d: *@This(), streams: u32) !Sample {
             d.calls += 1;
             try t.expectEqual(8, streams);
@@ -166,8 +182,9 @@ test "cold calibration publishes both prices and a hit restores them before the 
     for ([_]Source{ .miss, .hit }) |source| {
         var p = Prices{};
         var inner = bare;
-        try t.expectEqual(source, try p.resolve(&inner, io, key, dir, 8, &device));
+        try t.expectEqual(source, try p.resolve(&inner, io, key, dir, 8, true, &device));
         try t.expectEqual(1, device.calls);
+        try t.expectEqual(@as(usize, @intFromBool(source == .hit)), device.warmups);
         const facts = inner.drafter().facts();
         try t.expectEqual(3, facts.shared_costs.len);
         try t.expectEqual(64, facts.shared_costs[2].width);
@@ -187,6 +204,9 @@ test "cold calibration publishes both prices and a hit restores them before the 
     const good = cache.loadAt(Sample, a, io, key, dir) orelse return error.MissingPriceCache;
     var p = Prices{};
     var inner = bare;
+    try t.expectEqual(Source.hit, try p.resolve(&inner, io, key, dir, 8, false, &device));
+    try t.expectEqual(1, device.warmups);
+    try t.expectEqual(1, device.calls);
     for (0..7) |i| {
         var bad = good;
         switch (i) {
@@ -199,14 +219,38 @@ test "cold calibration publishes both prices and a hit restores them before the 
             else => bad.rows[3] = 128,
         }
         cache.saveAt(Sample, a, io, key, bad, dir);
-        try t.expectEqual(Source.miss, try p.resolve(&inner, io, key, dir, 8, &device));
+        try t.expectEqual(Source.miss, try p.resolve(&inner, io, key, dir, 8, true, &device));
         try t.expectEqual(i + 2, device.calls);
         try t.expectEqualDeep(good, cache.loadAt(Sample, a, io, key, dir).?);
     }
     cache.saveAt(u64, a, io, key, 0, dir);
-    try t.expectEqual(Source.miss, try p.resolve(&inner, io, key, dir, 8, &device));
-    try t.expectEqual(Source.disabled, try p.resolve(&inner, io, null, dir, 8, &device));
+    try t.expectEqual(Source.miss, try p.resolve(&inner, io, key, dir, 8, true, &device));
+    try t.expectEqual(Source.disabled, try p.resolve(&inner, io, null, dir, 8, true, &device));
     try t.expectEqual(10, device.calls);
+    try t.expectEqual(1, device.warmups);
+}
+
+test "hit warmup runs only untimed forwards for the cached graph widths" {
+    const t = std.testing;
+    const Recorder = struct {
+        rows: [8]u32 = undefined,
+        calls: usize = 0,
+        fn forward(r: *@This(), rows: u32) !void {
+            r.rows[r.calls] = rows;
+            r.calls += 1;
+        }
+    };
+    for ([_]usize{ 3, 5, 8, 9, 16 }) |streams| {
+        var r = Recorder{};
+        const sample = Sample{ .rows = grid(streams, 7), .hold = 11.8 };
+        try sample.warm(&r);
+        const expected: []const u32 = switch (streams) {
+            3 => &.{ 1, 1, 24, 24 },
+            5 => &.{ 1, 1, 32, 32, 40, 40 },
+            else => &.{ 1, 1, 32, 32, 64, 64 },
+        };
+        try t.expectEqualSlices(u32, expected, r.rows[0..r.calls]);
+    }
 }
 
 test "dense price identity separates builds, checkpoints, formats, devices and launch settings" {

@@ -4,7 +4,8 @@ const lanes = @import("lanes");
 const st = @import("core").safetensors;
 const df = @import("dflash");
 const backend = @import("backend.zig");
-const Chain = @import("pass.zig").Chain;
+const pass = @import("pass.zig");
+const Chain = pass.Chain;
 const draft_ops = @import("dflash2_ops.zig");
 const pricing = @import("dflash2_prices.zig");
 const Prices = pricing.Prices;
@@ -79,37 +80,64 @@ pub fn Drafter(comptime R: type) type {
             if (streams > m.slots or streams > m.pages or !pool.idle() or pool.census().kept != 0)
                 return error.DFlash2TimingSlots;
             const key = if (x.price_identity) |id| id.key(x.gpa, x.io, x.b, streams, &x.inner, R.head(x.b.e.w).mode) catch null else null;
-            const source = try x.prices.resolve(&x.inner, x.io, key, null, streams, x);
+            const source = try x.prices.resolve(&x.inner, x.io, key, null, streams, pass.graphOn(), x);
             const costs = x.inner.shared_costs;
             const last = costs[costs.len - 1];
             std.log.info("dense CUDA DFlash2 over {d} slots: 1 row {d:.2} ms, {d} rows {d:.2} ms, serial hold {d:.2} ms, price_cache={s}", .{ streams, costs[0].ms, last.width, last.ms, x.inner.hold_costs[0].ms, @tagName(source) });
         }
 
+        pub fn warm(x: *Self, streams: u32, sample: pricing.Sample) !void {
+            const timer = Timer.init(x, streams);
+            defer timer.unmap();
+            try timer.map();
+            try sample.warm(&timer);
+        }
+
         pub fn calibrate(x: *Self, streams: u32) !pricing.Sample {
-            const m = x.b.m;
-            var ids: [backend.round_rows]u32 = undefined;
-            for (&ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % m.g.vocab);
-            const block_ms = try x.holdMs(&ids);
-            // Each chain fits one fresh page. The next lease rewrites its table before a forward can use it.
-            defer for (0..streams) |slot| m.unmapPages(slot);
-            for (0..streams) |slot| try m.mapPages(x.b.e.s, slot, &.{@intCast(slot)}, 0);
-            try x.b.e.s.synchronize();
-            const timer: Timer = .{ .x = x, .streams = streams, .ids = &ids };
-            return pricing.Sample.measure(timer, streams, x.inner.depth, block_ms);
+            const timer = Timer.init(x, streams);
+            const block_ms = try x.holdMs(&timer.ids);
+            defer timer.unmap();
+            try timer.map();
+            return pricing.Sample.measure(&timer, streams, x.inner.depth, block_ms);
         }
 
         const Timer = struct {
             x: *Self,
             streams: usize,
-            ids: []const u32,
+            ids: [backend.round_rows]u32 = undefined,
 
-            pub fn time(t: Timer, rows: u32) !f64 {
+            fn init(x: *Self, streams: u32) Timer {
+                var timer = Timer{ .x = x, .streams = streams };
+                for (&timer.ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % x.b.m.g.vocab);
+                return timer;
+            }
+
+            // Each chain fits one fresh page. The next lease rewrites its table before a forward can use it.
+            fn map(t: *const Timer) !void {
+                for (0..t.streams) |slot| try t.x.b.m.mapPages(t.x.b.e.s, slot, &.{@intCast(slot)}, 0);
+                try t.x.b.e.s.synchronize();
+            }
+
+            fn unmap(t: *const Timer) void {
+                for (0..t.streams) |slot| t.x.b.m.unmapPages(slot);
+            }
+
+            pub fn forward(t: *const Timer, rows: u32) !void {
+                var chains: [backend.round_rows]Chain = undefined;
+                try t.submit(spread(&chains, t.streams, t.ids[0..rows]), rows);
+            }
+
+            pub fn time(t: *const Timer, rows: u32) !f64 {
                 var chains: [backend.round_rows]Chain = undefined;
                 const batch = spread(&chains, t.streams, t.ids[0..rows]);
                 const start = std.Io.Clock.awake.now(t.x.io);
+                try t.submit(batch, rows);
+                return elapsed(t.x.io, start);
+            }
+
+            fn submit(t: *const Timer, batch: []const Chain, rows: u32) !void {
                 try t.x.b.runForward(batch, false, 0, rows);
                 try t.x.b.e.s.synchronize();
-                return elapsed(t.x.io, start);
             }
         };
 
@@ -415,6 +443,9 @@ test "a missing hold or verify price fails before the drafter publishes either t
     const t = std.testing;
     const Broken = struct {
         hold: f64,
+        pub fn warm(_: @This(), _: u32, _: pricing.Sample) !void {
+            unreachable;
+        }
         pub fn calibrate(b: @This(), streams: u32) !pricing.Sample {
             return pricing.Sample.measure(b, streams, 7, b.hold);
         }
@@ -424,8 +455,8 @@ test "a missing hold or verify price fails before the drafter publishes either t
     };
     var inner: df.drafter.Drafter(lanes) = .{ .gpa = t.allocator, .ops = undefined, .graph = undefined, .source = undefined, .depth = 7, .step_ms = step_ms, .entries = &.{} };
     var prices = Prices{};
-    try t.expectError(error.InvalidHoldCost, prices.resolve(&inner, t.io, null, null, 4, Broken{ .hold = std.math.nan(f64) }));
-    try t.expectError(error.InvalidWindowCost, prices.resolve(&inner, t.io, null, null, 4, Broken{ .hold = 1 }));
+    try t.expectError(error.InvalidHoldCost, prices.resolve(&inner, t.io, null, null, 4, false, Broken{ .hold = std.math.nan(f64) }));
+    try t.expectError(error.InvalidWindowCost, prices.resolve(&inner, t.io, null, null, 4, false, Broken{ .hold = 1 }));
     const facts = inner.drafter().facts();
     try t.expect(facts.shared_costs.len == 0 and facts.hold_costs.len == 0);
     try t.expectEqual(step_ms, facts.step_ms);
